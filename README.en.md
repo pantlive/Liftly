@@ -3,7 +3,7 @@ Stand for a while
 
 English | [中文](README.md)
 
-Liftly (站会儿) is a small always-on Windows desktop tool: after you work for a while it locks the keyboard and mouse and covers every display with a full-screen dark overlay; when the break ends it unlocks automatically. There is a single `liftly.exe`, it never talks to the network, and it lives in the system tray.
+Liftly (站会儿) is a small always-on Windows desktop tool: after you work for a while it locks the keyboard and mouse and covers every display with a full-screen dark overlay; when the break ends it unlocks automatically. It runs as a single `liftly.exe` in the system tray and connects to GitHub only to check for or download updates. You can turn off automatic checks in Settings.
 
 ## Who it is for: a helper for lower-back pain
 
@@ -21,7 +21,7 @@ People who sit for long stretches often forget to stand up, and their lower back
 - Timing pauses while the workstation is locked; unlocking or waking from sleep starts a fresh full work period.
 - Emergency unlock: during a break, press the emergency chord to end the break early (the default is Ctrl+Alt+Shift+F12; change it in Settings or the INI; on by default, and it can be turned off). The overlay hint shows the current chord.
 - Optional global hotkeys: assign chords for “take a break now” and “pause/resume” in Settings or the INI. Both default to unset. To clear a binding, focus its field in Settings and press Backspace, or set it to `none` in the INI. Saving applies hotkey changes immediately and preserves the current timer. If another program already owns the chord, a tray balloon reports the registration failure.
-- Driven by a monotonic clock and a single `SetTimer`; no polling while idle.
+- The break countdown uses a monotonic clock and a Windows timer.
 
 All UI copy follows `language` and can be changed in Settings; the desktop bubble and lock-screen overlay use the same setting.
 
@@ -51,6 +51,14 @@ After you download or build it, put `liftly.exe` in any folder and double-click.
 
 Changes from the tray take effect immediately and are saved to `liftly.ini`, keeping comments and other settings. Unchanged command-line overrides are not written back. Changing the work, break, or warning duration restarts the work timer while working; while paused it stays paused and resets the work duration; an in-progress break is left alone. Changing only the language or a hotkey does not reset the timer. Dragging the bubble only saves position; dragging an edge to resize only saves size and (when the top-left corner moved) position; neither resets the timer. “显示桌面倒计时”, “气泡大小”, and “气泡皮肤” on the tray menu only affect the bubble and also do not reset the timer. Lock-screen colors and the optional image take effect on the next break and keep the current timer running. If saving fails, a tray balloon still appears and the change stays in effect for this run. The timer keeps running while the Settings window is open; when a break starts the window is closed and unsaved edits are discarded.
 
+## Updates
+
+Liftly checks GitHub for a stable release about one minute after launch and every 24 hours thereafter. When an update is available, click the tray notification or choose “Update to vX.Y.Z…” from the tray menu. You can also choose “Check for updates…” manually, even with automatic checks turned off.
+
+After you approve the download, Liftly asks whether to install the update and restart. If you decline, you can confirm later from the tray menu. If the app folder is read-only, Liftly saves the update to your Windows Downloads folder and selects it in Explorer. Exit Liftly, rename the downloaded file to `liftly.exe`, and replace the original file.
+
+For releases, use a stable tag in `vX.Y.Z` format and upload the executable as `liftly.exe`.
+
 ## Settings
 
 | Key | Default | Range | Description |
@@ -68,6 +76,7 @@ Changes from the tray take effect immediately and are saved to `liftly.ini`, kee
 | `bubble_scale` | `100` | `50..=300` | Bubble size percent; `100` is the standard size. The tray menu can switch 80/100/125/150/200, or you can drag the bubble edge |
 | `bubble_theme` | `green` | `green`/`blue`/`orange`/`dark`/`pink` | Bubble skin; the tray menu can switch fresh green, sky blue, warm orange, dark, or sakura pink. Illegal values are ignored |
 | `language` | `auto` | `auto`/`zh`/`en` | UI language. `auto` follows the Windows display language (Chinese on a Chinese UI, English otherwise). The tray menu, Settings window, reminder popup, error dialogs, desktop bubble, and lock-screen overlay all follow this setting; change it under “Language” in Settings. Saving other settings does not append this key |
+| `check_update` | `true` | `true`/`false` | Check GitHub for updates automatically. You can change this in Settings |
 | `overlay_theme` | `dark` | `dark`/`navy`/`forest`/`warm`/`purple` | Lock-screen colors. `dark` matches the original dark overlay. The tray menu can switch dark, navy, forest, warm, or purple. Illegal values are ignored. Saving other settings does not append this key |
 | `overlay_image` | `none` | A quoted path or `none` | Lock-screen image. An empty value or `none` means no image. Values are always written in double quotes, so spaces, `#`, and `;` in the path are kept; only text after the closing quote is a trailing comment. An unquoted value is still cut at the first `#` or `;`. A missing or unreadable image falls back to a solid color. Saving other settings does not append this key |
 

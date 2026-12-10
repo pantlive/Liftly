@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod popup;
 pub mod settings;
 pub mod tray;
+mod update;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -15,7 +16,8 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, SetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    LRESULT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -29,6 +31,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
@@ -50,6 +53,8 @@ pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 pub const WM_EMERGENCY_UNLOCK: u32 = WM_APP + 2;
 pub const WM_BUBBLE_MOVED: u32 = WM_APP + 3;
 pub const WM_BUBBLE_SCALED: u32 = WM_APP + 4;
+const WM_UPDATE_CHECKED: u32 = WM_APP + 5;
+const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 6;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -85,6 +90,9 @@ fn install_panic_hook() {
 /// 程序入口。
 pub fn run() {
     install_panic_hook();
+    if !update::wait_for_previous_process() {
+        return;
+    }
 
     // 先读取配置并确定界面语言，连“已在运行”的提示也要使用正确的语言。
     let cfg = load_config();
@@ -92,8 +100,10 @@ pub fn run() {
     let lang = i18n::current();
 
     unsafe {
-        if is_second_instance() {
-            if crate::autostart::is_autostart_launch(std::env::args().skip(1)) {
+        let Some(instance) = Instance::acquire() else {
+            if crate::autostart::is_autostart_launch(
+                update::launch_args().filter_map(|arg| arg.into_string().ok()),
+            ) {
                 return;
             }
             message_box(
@@ -102,7 +112,7 @@ pub fn run() {
                 MB_OK | MB_ICONINFORMATION,
             );
             return;
-        }
+        };
 
         set_dpi_awareness();
 
@@ -138,6 +148,7 @@ pub fn run() {
             UnregisterClassW(class.as_ptr(), hinstance);
             return;
         }
+        update::cleanup_staging();
 
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
@@ -159,6 +170,7 @@ pub fn run() {
             startup_attempts: 0,
             startup_announced: false,
             hotkey_notice: None,
+            updater: update::Updater::default(),
         };
         APP.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(app));
@@ -173,6 +185,7 @@ pub fn run() {
                 app.update_tip(now);
                 app.sync_bubble(now);
                 app.arm_timer(now);
+                app.arm_update_timer(update::INITIAL_DELAY);
                 // 托盘图标和启动气泡等主循环开始后再处理，避免启动阶段弹窗阻塞初始化。
                 SetTimer(hwnd, STARTUP_TIMER_ID, 500, None);
             }
@@ -185,30 +198,41 @@ pub fn run() {
         }
 
         // 正常退出时的兜底清理；cleanup 本身可重复调用。
-        APP.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if let Some(app) = slot.as_mut() {
-                app.cleanup();
-            }
-            slot.take();
+        let restart = APP.with(|cell| {
+            let mut app = cell.borrow_mut().take()?;
+            app.cleanup();
+            app.updater.take_restart()
         });
         // 先注销窗口类，再由局部变量释放该类引用的图标。
         UnregisterClassW(class.as_ptr(), hinstance);
+        drop(instance);
+        if let Some(restart) = restart {
+            if let Err(text) = restart.resume(i18n::current()) {
+                message_box(i18n::current(), &text, MB_OK | MB_ICONERROR);
+            }
+        }
     }
 }
 
-unsafe fn is_second_instance() -> bool {
-    SetLastError(0);
-    let handle: HANDLE = CreateMutexW(std::ptr::null(), 0, wide(MUTEX_NAME).as_ptr());
-    if handle.is_null() {
-        return false;
+struct Instance(HANDLE);
+
+impl Instance {
+    unsafe fn acquire() -> Option<Self> {
+        SetLastError(0);
+        let handle = CreateMutexW(std::ptr::null(), 0, wide(MUTEX_NAME).as_ptr());
+        let instance = Self(handle);
+        if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(instance)
     }
-    if GetLastError() == ERROR_ALREADY_EXISTS {
-        windows_sys::Win32::Foundation::CloseHandle(handle);
-        true
-    } else {
-        // 故意不关闭：句柄随进程退出释放，用于维持单实例。
-        false
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
     }
 }
 
@@ -264,11 +288,7 @@ fn load_config() -> Config {
         Some(text) => Config::parse_ini(&text),
         None => Config::default(),
     };
-    cfg.apply_args(
-        std::env::args_os()
-            .skip(1)
-            .filter_map(|arg| arg.into_string().ok()),
-    );
+    cfg.apply_args(update::launch_args().filter_map(|arg| arg.into_string().ok()));
     cfg
 }
 
@@ -360,6 +380,7 @@ enum WndOutcome {
     Default,
     ShowMenu,
     OpenSettings,
+    ShowUpdate,
     DestroyMain,
 }
 
@@ -379,6 +400,7 @@ struct App {
     startup_announced: bool,
     /// 启动气泡之后再提示，避免被“已启动”气泡盖住；托盘未就绪时先留着。
     hotkey_notice: Option<String>,
+    updater: update::Updater,
 }
 
 impl App {
@@ -402,6 +424,7 @@ impl App {
         // 锁屏背景只影响下一次休息，不重置当前计时。
         timing_patch.overlay_theme = None;
         timing_patch.overlay_image = None;
+        timing_patch.check_update = None;
         if timing_patch != ConfigPatch::default() {
             self.schedule.apply_config(&self.cfg, now);
             self.popup.hide();
@@ -409,6 +432,9 @@ impl App {
         self.sync_bubble(now);
         self.update_tip(now);
         self.arm_timer(now);
+        if patch.check_update.is_some() {
+            self.arm_update_timer(update::INITIAL_DELAY);
+        }
         self.save_patch(&patch);
         if hotkeys_changed {
             self.register_global_hotkeys();
@@ -652,6 +678,7 @@ impl App {
             );
         }
         self.startup_announced = true;
+        update::cleanup_backup();
         self.flush_hotkey_notice();
         true
     }
@@ -664,6 +691,7 @@ impl App {
         for event in events {
             match event {
                 Event::Warn { secs_left } => {
+                    update::suspend_prompt(self.hwnd);
                     if !self.popup.show(self.schedule.deadline_ms()) {
                         // 弹窗创建失败时保留原来的托盘气泡提醒。
                         let text = i18n::warn_balloon(lang, secs_left);
@@ -709,6 +737,7 @@ impl App {
     }
 
     fn enter_break(&mut self, now: u64) {
+        update::suspend_prompt(self.hwnd);
         self.popup.hide();
         close_overlay_picker();
         let emergency = self.emergency_combo();
@@ -809,6 +838,8 @@ impl App {
         unsafe {
             KillTimer(self.hwnd, TIMER_ID);
             KillTimer(self.hwnd, STARTUP_TIMER_ID);
+            KillTimer(self.hwnd, update::TIMER_ID);
+            KillTimer(self.hwnd, update::POLL_TIMER_ID);
         }
         self.stop_break_resources();
         self.popup.hide();
@@ -835,19 +866,30 @@ impl App {
         match msg {
             WM_TIMER => {
                 // 菜单打开期间也照常处理：TrackPopupMenu 的模态循环会分发 WM_TIMER。
-                if wparam == TIMER_ID {
-                    self.on_timer();
-                } else if wparam == STARTUP_TIMER_ID && !self.announce_startup() {
-                    return WndOutcome::DestroyMain;
+                match wparam {
+                    TIMER_ID => self.on_timer(),
+                    STARTUP_TIMER_ID => {
+                        if !self.announce_startup() {
+                            return WndOutcome::DestroyMain;
+                        }
+                    }
+                    update::TIMER_ID => self.automatic_update(),
+                    update::POLL_TIMER_ID => return self.handle_update_result(),
+                    _ => {}
                 }
                 WndOutcome::Handled(0)
             }
+            WM_UPDATE_CHECKED | WM_UPDATE_DOWNLOADED => self.handle_update_result(),
             WM_TRAY_CALLBACK => {
                 let mouse_msg = lparam as u32;
                 if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
                     WndOutcome::ShowMenu
                 } else if mouse_msg == WM_LBUTTONDBLCLK {
                     WndOutcome::OpenSettings
+                } else if mouse_msg == NIN_BALLOONUSERCLICK && self.tray.take_update_balloon_click()
+                {
+                    self.request_update();
+                    WndOutcome::ShowUpdate
                 } else {
                     WndOutcome::Handled(0)
                 }
@@ -895,6 +937,7 @@ impl App {
                 match wparam as u32 {
                     WTS_SESSION_LOCK if !self.locked => {
                         self.locked = true;
+                        update::suspend_prompt(self.hwnd);
                         // 锁屏始终隐藏气泡；是否暂停计时仍由 reset_on_unlock 决定。
                         if self.cfg.reset_on_unlock && self.schedule.phase() == Phase::Working {
                             self.schedule.pause(now);
@@ -989,6 +1032,10 @@ unsafe extern "system" fn main_wnd_proc(
             open_settings(hwnd);
             0
         }
+        WndOutcome::ShowUpdate => {
+            update::show_prompt(hwnd);
+            0
+        }
         WndOutcome::DestroyMain => {
             DestroyWindow(hwnd);
             0
@@ -1001,6 +1048,7 @@ unsafe extern "system" fn main_wnd_proc(
 unsafe fn show_tray_menu(hwnd: HWND) {
     if !OVERLAY_PICKER.with(Cell::get).is_null()
         || settings::bring_to_front()
+        || IsWindowEnabled(hwnd) == 0
         || MENU_OPEN.load(Ordering::SeqCst)
     {
         return;
@@ -1008,19 +1056,33 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let state = APP.with(|cell| {
         let slot = cell.try_borrow().ok()?;
         let app = slot.as_ref()?;
-        (app.schedule.phase() != Phase::Breaking)
-            .then(|| (app.schedule.phase() == Phase::Paused, app.cfg.clone()))
+        (app.schedule.phase() != Phase::Breaking).then(|| {
+            (
+                app.schedule.phase() == Phase::Paused,
+                app.cfg.clone(),
+                app.updater.menu_item(i18n::current()),
+            )
+        })
     });
-    let Some((paused, cfg)) = state else {
+    let Some((paused, cfg, update_item)) = state else {
         return;
     };
     MENU_OPEN.store(true, Ordering::SeqCst);
-    let action = tray::show_menu(hwnd, paused, &cfg);
+    let action = tray::show_menu(hwnd, paused, &cfg, &update_item);
     MENU_OPEN.store(false, Ordering::SeqCst);
 
     // 任何模态窗口都必须在释放 APP 借用后打开，确保 WM_TIMER 能重入。
     if action == Some(tray::MenuAction::OpenSettings) {
         open_settings(hwnd);
+        return;
+    }
+    if action == Some(tray::MenuAction::CheckUpdate) {
+        APP.with(|cell| {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                app.request_update();
+            }
+        });
+        update::show_prompt(hwnd);
         return;
     }
     if action == Some(tray::MenuAction::ChooseOverlayImage) {
@@ -1094,6 +1156,9 @@ unsafe fn open_settings(hwnd: HWND) {
         return;
     }
     if settings::bring_to_front() || MENU_OPEN.load(Ordering::SeqCst) {
+        return;
+    }
+    if IsWindowEnabled(hwnd) == 0 {
         return;
     }
     let cfg = APP.with(|cell| {

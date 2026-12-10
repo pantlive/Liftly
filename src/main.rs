@@ -11,6 +11,8 @@ mod i18n;
 #[cfg(any(windows, test))]
 mod schedule;
 #[cfg(any(windows, test))]
+mod update;
+#[cfg(any(windows, test))]
 mod view;
 
 #[cfg(test)]

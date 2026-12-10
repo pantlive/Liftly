@@ -31,6 +31,7 @@ const ID_LANGUAGE: i32 = 1007;
 const ID_EMERGENCY_HOTKEY: i32 = 1008;
 const ID_BREAK_NOW_HOTKEY: i32 = 1009;
 const ID_PAUSE_HOTKEY: i32 = 1010;
+const ID_CHECK_UPDATE: i32 = 1011;
 
 const DIALOG_WIDTH: u16 = 330;
 /// 三行热键插在语言和复选框之间，复选框与按钮下移 3×27。
@@ -134,6 +135,7 @@ unsafe extern "system" fn dialog_proc(
                 (ID_RESET, state.initial.reset_on_unlock),
                 (ID_EMERGENCY, state.initial.emergency_unlock),
                 (ID_AUTOSTART, state.autostart_initial),
+                (ID_CHECK_UPDATE, state.initial.check_update),
             ] {
                 SendDlgItemMessageW(hwnd, id, BM_SETCHECK, usize::from(checked), 0);
             }
@@ -252,6 +254,8 @@ unsafe fn read_patch(hwnd: HWND, initial: &Config, lang: Lang) -> Result<ConfigP
     let reset = SendDlgItemMessageW(hwnd, ID_RESET, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
     let emergency =
         SendDlgItemMessageW(hwnd, ID_EMERGENCY, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    let check_update =
+        SendDlgItemMessageW(hwnd, ID_CHECK_UPDATE, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
     let language = language_from_index(SendDlgItemMessageW(hwnd, ID_LANGUAGE, CB_GETCURSEL, 0, 0));
     let emergency_hotkey = read_hotkey_control(hwnd, ID_EMERGENCY_HOTKEY, lang)?;
     let break_now = read_hotkey_control(hwnd, ID_BREAK_NOW_HOTKEY, lang)?;
@@ -268,6 +272,7 @@ unsafe fn read_patch(hwnd: HWND, initial: &Config, lang: Lang) -> Result<ConfigP
         warn_seconds: (values[2] != initial.warn_seconds).then_some(values[2]),
         reset_on_unlock: (reset != initial.reset_on_unlock).then_some(reset),
         emergency_unlock: (emergency != initial.emergency_unlock).then_some(emergency),
+        check_update: (check_update != initial.check_update).then_some(check_update),
         language: (language != initial.language).then_some(language),
         emergency_hotkey: match emergency_hotkey {
             Some(hotkey) if hotkey != initial.emergency_hotkey => Some(hotkey),
@@ -487,6 +492,15 @@ fn dialog_template(lang: Lang) -> Vec<u32> {
         i18n::tr(lang, Msg::SettingsAutostart),
         ID_AUTOSTART as u16,
         [12, 223, 145, 16],
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+    );
+    control(
+        &mut control_count,
+        &mut bytes,
+        0x80,
+        i18n::tr(lang, Msg::SettingsCheckUpdate),
+        ID_CHECK_UPDATE as u16,
+        [170, 223, 145, 16],
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
     );
     control(
