@@ -2,14 +2,16 @@
 
 mod autostart;
 pub mod bubble;
+mod global_hotkey;
 pub mod hooks;
 pub mod overlay;
 pub mod popup;
 pub mod settings;
 pub mod tray;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{
@@ -21,12 +23,19 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ENABLEHOOK, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
-    merge_into_ini, BubblePosition, BubbleTheme, Config, ConfigPatch, BUBBLE_SCALE_RANGE,
+    merge_into_ini, BubblePosition, BubbleTheme, Config, ConfigPatch, OverlayTheme,
+    BUBBLE_SCALE_RANGE,
 };
+use crate::hotkey::Hotkey;
 use crate::i18n::{self, Lang, Msg};
 use crate::schedule::{Event, Phase, Schedule};
 use crate::view;
@@ -47,6 +56,7 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
+    static OVERLAY_PICKER: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// UTF-16 字符串辅助函数，返回值以 0 结尾。
@@ -147,6 +157,8 @@ pub fn run() {
             away: false,
             locked: false,
             startup_attempts: 0,
+            startup_announced: false,
+            hotkey_notice: None,
         };
         APP.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(app));
@@ -157,6 +169,7 @@ pub fn run() {
         APP.with(|cell| {
             if let Some(app) = cell.borrow_mut().as_mut() {
                 app.wts_registered = wts_ok;
+                app.register_global_hotkeys();
                 app.update_tip(now);
                 app.sync_bubble(now);
                 app.arm_timer(now);
@@ -212,6 +225,22 @@ unsafe fn set_dpi_awareness() {
         }
     }
     let _ = SetProcessDPIAware();
+}
+
+/// 相对路径按 `liftly.exe` 所在目录解析，和 INI 放在同一处。绝对路径原样使用。
+fn overlay_image_path(cfg: &Config) -> Option<String> {
+    let path = cfg.overlay_image.as_deref()?;
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        return Some(path.to_owned());
+    }
+    let Ok(ini) = ini_path() else {
+        return Some(path.to_owned());
+    };
+    let Some(dir) = ini.parent() else {
+        return Some(path.to_owned());
+    };
+    Some(dir.join(candidate).to_string_lossy().into_owned())
 }
 
 fn ini_path() -> std::io::Result<std::path::PathBuf> {
@@ -347,20 +376,32 @@ struct App {
     away: bool,
     locked: bool,
     startup_attempts: u32,
+    startup_announced: bool,
+    /// 启动气泡之后再提示，避免被“已启动”气泡盖住；托盘未就绪时先留着。
+    hotkey_notice: Option<String>,
 }
 
 impl App {
     /// 所有设置入口共用同一流程，写盘失败仍保留本次运行的新配置。
-    fn apply_patch(&mut self, patch: ConfigPatch) {
+    /// 返回 `true` 表示已经按新配置重新注册了全局热键。
+    fn apply_patch(&mut self, patch: ConfigPatch) -> bool {
         let Ok(cfg) = self.cfg.apply_patch(&patch) else {
-            return;
+            return false;
         };
+        let hotkeys_changed =
+            patch.hotkey_break_now.is_some() || patch.hotkey_toggle_pause.is_some();
         self.cfg = cfg;
         apply_ui_language(&self.cfg);
         let now = now_ms();
-        // 只改语言时无需重启工作周期，也不应关闭正在显示的提醒弹窗。
+        // 只改语言或热键时无需重启工作周期，也不应关闭正在显示的提醒弹窗。
         let mut timing_patch = patch.clone();
         timing_patch.language = None;
+        timing_patch.emergency_hotkey = None;
+        timing_patch.hotkey_break_now = None;
+        timing_patch.hotkey_toggle_pause = None;
+        // 锁屏背景只影响下一次休息，不重置当前计时。
+        timing_patch.overlay_theme = None;
+        timing_patch.overlay_image = None;
         if timing_patch != ConfigPatch::default() {
             self.schedule.apply_config(&self.cfg, now);
             self.popup.hide();
@@ -369,6 +410,47 @@ impl App {
         self.update_tip(now);
         self.arm_timer(now);
         self.save_patch(&patch);
+        if hotkeys_changed {
+            self.register_global_hotkeys();
+        }
+        hotkeys_changed
+    }
+
+    fn emergency_combo(&self) -> Option<Hotkey> {
+        self.cfg
+            .emergency_unlock
+            .then_some(self.cfg.emergency_hotkey)
+    }
+
+    fn register_global_hotkeys(&mut self) {
+        global_hotkey::unregister_all(self.hwnd);
+        let failed = global_hotkey::register_all(self.hwnd, &self.cfg);
+        self.hotkey_notice = if failed.is_empty() {
+            None
+        } else {
+            let lang = i18n::current();
+            Some(
+                failed
+                    .iter()
+                    .map(|combo| i18n::hotkey_register_failed(lang, combo))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        // 启动提示还没显示时先留着，避免失败提示被下一条气泡盖住。
+        if self.startup_announced {
+            self.flush_hotkey_notice();
+        }
+    }
+
+    fn flush_hotkey_notice(&mut self) {
+        let Some(text) = self.hotkey_notice.as_deref() else {
+            return;
+        };
+        let lang = i18n::current();
+        if self.tray.balloon(i18n::tr(lang, Msg::AppName), text) {
+            self.hotkey_notice = None;
+        }
     }
 
     /// 只把本次用户修改的字段写回 INI；保存失败不影响本次运行。
@@ -435,6 +517,30 @@ impl App {
         self.sync_bubble(now);
         self.save_patch(&ConfigPatch {
             bubble_theme: Some(theme),
+            ..ConfigPatch::default()
+        });
+    }
+
+    /// 锁屏配色写入配置，不重置计时，下次休息才生效。
+    fn set_overlay_theme(&mut self, theme: OverlayTheme) {
+        if self.cfg.overlay_theme == theme {
+            return;
+        }
+        self.cfg.overlay_theme = theme;
+        self.save_patch(&ConfigPatch {
+            overlay_theme: Some(theme),
+            ..ConfigPatch::default()
+        });
+    }
+
+    /// 设置或清除锁屏图片。`None` 表示清除。不重置计时，下次休息才生效。
+    fn set_overlay_image(&mut self, image: Option<String>) {
+        if self.cfg.overlay_image == image {
+            return;
+        }
+        self.cfg.overlay_image = image.clone();
+        self.save_patch(&ConfigPatch {
+            overlay_image: Some(image),
             ..ConfigPatch::default()
         });
     }
@@ -545,6 +651,8 @@ impl App {
                 MB_OK | MB_ICONWARNING,
             );
         }
+        self.startup_announced = true;
+        self.flush_hotkey_notice();
         true
     }
 
@@ -602,10 +710,24 @@ impl App {
 
     fn enter_break(&mut self, now: u64) {
         self.popup.hide();
-        let deadline = self.schedule.deadline_ms();
-        self.overlay.start(deadline, self.cfg.emergency_unlock);
+        close_overlay_picker();
+        let emergency = self.emergency_combo();
+        let image = overlay_image_path(&self.cfg);
+        let failed = self.overlay.start(
+            self.schedule.deadline_ms(),
+            emergency,
+            self.cfg.overlay_theme,
+            image.as_deref(),
+        );
         if self.hooks.is_none() {
-            self.hooks = Some(hooks::install(self.hwnd, self.cfg.emergency_unlock));
+            self.hooks = Some(hooks::install(self.hwnd, emergency));
+        }
+        if failed {
+            let lang = i18n::current();
+            self.tray.balloon(
+                i18n::tr(lang, Msg::AppName),
+                i18n::tr(lang, Msg::OverlayImageFailed),
+            );
         }
         self.update_tip(now);
         self.sync_bubble(now);
@@ -666,8 +788,7 @@ impl App {
 
     fn on_display_change(&mut self) {
         if self.schedule.phase() == Phase::Breaking {
-            let deadline = self.schedule.deadline_ms();
-            self.overlay.rebuild(deadline, self.cfg.emergency_unlock);
+            self.overlay.rebuild();
         }
         self.sync_bubble(now_ms());
         // 显示器拔插或缩放变化后，尺寸和位置可能越界；同步时不会移动已有窗口。
@@ -682,7 +803,9 @@ impl App {
     }
 
     fn cleanup(&mut self) {
+        global_hotkey::unregister_all(self.hwnd);
         settings::close_without_save();
+        close_overlay_picker();
         unsafe {
             KillTimer(self.hwnd, TIMER_ID);
             KillTimer(self.hwnd, STARTUP_TIMER_ID);
@@ -703,6 +826,9 @@ impl App {
         if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 {
             self.tray.readd();
             self.update_tip(now_ms());
+            if self.startup_announced {
+                self.flush_hotkey_notice();
+            }
             return WndOutcome::Handled(0);
         }
 
@@ -728,6 +854,21 @@ impl App {
             }
             WM_EMERGENCY_UNLOCK => {
                 self.emergency_unlock();
+                WndOutcome::Handled(0)
+            }
+            WM_HOTKEY => {
+                // 设置窗口打开时所有者会被禁用，忽略注销前已经入队的热键消息。
+                if !MENU_OPEN.load(Ordering::SeqCst)
+                    && !self.locked
+                    && self.schedule.phase() != Phase::Breaking
+                    && unsafe { IsWindowEnabled(self.hwnd) != 0 }
+                {
+                    match wparam as i32 {
+                        global_hotkey::ID_BREAK_NOW => self.break_now(),
+                        global_hotkey::ID_TOGGLE_PAUSE => self.toggle_pause(),
+                        _ => {}
+                    }
+                }
                 WndOutcome::Handled(0)
             }
             WM_BUBBLE_MOVED => {
@@ -858,7 +999,10 @@ unsafe extern "system" fn main_wnd_proc(
 /// 弹出托盘菜单。菜单期间不暂停定时器：TrackPopupMenu 的模态循环会分发 WM_TIMER，
 /// 若计时到点会在关闭菜单后进入休息。
 unsafe fn show_tray_menu(hwnd: HWND) {
-    if settings::bring_to_front() || MENU_OPEN.load(Ordering::SeqCst) {
+    if !OVERLAY_PICKER.with(Cell::get).is_null()
+        || settings::bring_to_front()
+        || MENU_OPEN.load(Ordering::SeqCst)
+    {
         return;
     }
     let state = APP.with(|cell| {
@@ -879,6 +1023,19 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         open_settings(hwnd);
         return;
     }
+    if action == Some(tray::MenuAction::ChooseOverlayImage) {
+        // 取消对话框则不改配置。
+        if let Some(path) = pick_overlay_image(hwnd) {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if app.schedule.phase() != Phase::Breaking {
+                        app.set_overlay_image(Some(path));
+                    }
+                }
+            });
+        }
+        return;
+    }
     let destroy = APP.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return false;
@@ -896,18 +1053,26 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             }
             Some(tray::MenuAction::SetBubbleScale(value)) => app.set_bubble_scale(value),
             Some(tray::MenuAction::SetBubbleTheme(value)) => app.set_bubble_theme(value),
-            Some(tray::MenuAction::SetWork(value)) => app.apply_patch(ConfigPatch {
-                work_minutes: Some(value),
-                ..ConfigPatch::default()
-            }),
-            Some(tray::MenuAction::SetBreak(value)) => app.apply_patch(ConfigPatch {
-                break_minutes: Some(value),
-                ..ConfigPatch::default()
-            }),
-            Some(tray::MenuAction::SetWarn(value)) => app.apply_patch(ConfigPatch {
-                warn_seconds: Some(value),
-                ..ConfigPatch::default()
-            }),
+            Some(tray::MenuAction::SetOverlayTheme(value)) => app.set_overlay_theme(value),
+            Some(tray::MenuAction::ClearOverlayImage) => app.set_overlay_image(None),
+            Some(tray::MenuAction::SetWork(value)) => {
+                app.apply_patch(ConfigPatch {
+                    work_minutes: Some(value),
+                    ..ConfigPatch::default()
+                });
+            }
+            Some(tray::MenuAction::SetBreak(value)) => {
+                app.apply_patch(ConfigPatch {
+                    break_minutes: Some(value),
+                    ..ConfigPatch::default()
+                });
+            }
+            Some(tray::MenuAction::SetWarn(value)) => {
+                app.apply_patch(ConfigPatch {
+                    warn_seconds: Some(value),
+                    ..ConfigPatch::default()
+                });
+            }
             Some(tray::MenuAction::Exit) => {
                 app.cleanup();
                 return true;
@@ -925,6 +1090,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
 /// 系统对话框自带模态消息循环；调用前后均只短暂借用 APP。
 unsafe fn open_settings(hwnd: HWND) {
+    if !OVERLAY_PICKER.with(Cell::get).is_null() {
+        return;
+    }
     if settings::bring_to_front() || MENU_OPEN.load(Ordering::SeqCst) {
         return;
     }
@@ -936,15 +1104,87 @@ unsafe fn open_settings(hwnd: HWND) {
     let Some(cfg) = cfg else {
         return;
     };
+    // 设置窗口里的热键控件需要收到按键；已注册的全局热键会被系统直接截走。
+    global_hotkey::unregister_all(hwnd);
     let patch = settings::show(hwnd, &cfg);
+    if IsWindow(hwnd) == 0 {
+        return;
+    }
     APP.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            if let Some(app) = slot.as_mut() {
-                if let Some(patch) = patch {
-                    app.apply_patch(patch);
-                }
-                app.arm_timer(now_ms());
-            }
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
+        let reregistered = patch.is_some_and(|patch| app.apply_patch(patch));
+        if !reregistered {
+            app.register_global_hotkeys();
         }
+        app.arm_timer(now_ms());
     });
+}
+
+/// 选择 jpg、jpeg、png 或 bmp。取消或失败时返回 `None`。
+unsafe fn pick_overlay_image(owner: HWND) -> Option<String> {
+    let lang = i18n::current();
+    let filter = image_file_filter(lang);
+    let title = wide(i18n::tr(lang, Msg::TrayChooseOverlayImage));
+    let mut file = vec![0_u16; 32_768];
+    let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+    dialog.lStructSize = u32::try_from(size_of::<OPENFILENAMEW>()).unwrap_or(u32::MAX);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = file.as_mut_ptr();
+    dialog.nMaxFile = u32::try_from(file.len()).unwrap_or(u32::MAX);
+    dialog.lpstrTitle = title.as_ptr();
+    dialog.Flags = OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_HIDEREADONLY
+        | OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_ENABLEHOOK;
+    dialog.nFilterIndex = 1;
+    dialog.lpfnHook = Some(overlay_picker_hook);
+    let selected = GetOpenFileNameW(&mut dialog);
+    OVERLAY_PICKER.with(|picker| picker.set(std::ptr::null_mut()));
+    if selected == 0 {
+        return None;
+    }
+    let end = file
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(file.len());
+    let path = String::from_utf16_lossy(&file[..end]);
+    (!path.is_empty()).then_some(path)
+}
+
+unsafe extern "system" fn overlay_picker_hook(
+    child: HWND,
+    message: u32,
+    _wparam: WPARAM,
+    _lparam: LPARAM,
+) -> usize {
+    if message == WM_INITDIALOG {
+        // Explorer 样式的钩子接收子窗口句柄，取消命令要发给父对话框。
+        OVERLAY_PICKER.with(|picker| picker.set(GetParent(child)));
+    }
+    0
+}
+
+fn close_overlay_picker() {
+    let dialog = OVERLAY_PICKER.with(Cell::get);
+    if !dialog.is_null() {
+        unsafe { PostMessageW(dialog, WM_COMMAND, IDCANCEL as WPARAM, 0) };
+    }
+}
+
+fn image_file_filter(lang: Lang) -> Vec<u16> {
+    let mut filter = Vec::new();
+    filter.extend(i18n::tr(lang, Msg::OverlayImageFilter).encode_utf16());
+    filter.push(0);
+    filter.extend("*.jpg;*.jpeg;*.png;*.bmp".encode_utf16());
+    filter.push(0);
+    filter.push(0);
+    filter
 }

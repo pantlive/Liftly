@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_F12, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    GetAsyncKeyState, VK_CANCEL, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_PAUSE,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
@@ -17,9 +17,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::WM_EMERGENCY_UNLOCK;
+use crate::hotkey::Hotkey;
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
-static EMERGENCY_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 0 表示本次休息不接受紧急解锁。
+static EMERGENCY_VK: AtomicU32 = AtomicU32::new(0);
+static EMERGENCY_NEED: AtomicU32 = AtomicU32::new(0);
+static EMERGENCY_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static MODIFIERS: AtomicU32 = AtomicU32::new(0);
 static EMERGENCY_SENT: AtomicBool = AtomicBool::new(false);
@@ -38,15 +42,26 @@ const CTRL_BITS: u32 = CTRL_LEFT | CTRL_RIGHT | CTRL_GENERIC;
 const ALT_BITS: u32 = ALT_LEFT | ALT_RIGHT | ALT_GENERIC;
 const SHIFT_BITS: u32 = SHIFT_LEFT | SHIFT_RIGHT | SHIFT_GENERIC;
 
+const NEED_CTRL: u32 = 1;
+const NEED_ALT: u32 = 2;
+const NEED_SHIFT: u32 = 4;
+
 pub struct Hooks {
     keyboard: HHOOK,
     mouse: HHOOK,
 }
 
-pub fn install(main_hwnd: HWND, emergency_unlock: bool) -> Hooks {
+pub fn install(main_hwnd: HWND, emergency: Option<Hotkey>) -> Hooks {
     unsafe {
         LOCKED.store(true, Ordering::SeqCst);
-        EMERGENCY_ENABLED.store(emergency_unlock, Ordering::SeqCst);
+        store_emergency(emergency);
+        // 进入休息时主键可能还按着，尤其是与“立即休息”共用组合键时。
+        EMERGENCY_KEY_DOWN.store(
+            emergency.is_some_and(|hotkey| {
+                key_is_down(hotkey.vk) || (hotkey.vk == VK_PAUSE && key_is_down(VK_CANCEL))
+            }),
+            Ordering::SeqCst,
+        );
         MAIN_HWND.store(main_hwnd as isize, Ordering::SeqCst);
         MODIFIERS.store(initial_modifiers(), Ordering::SeqCst);
         EMERGENCY_SENT.store(false, Ordering::SeqCst);
@@ -93,7 +108,8 @@ pub fn uninstall(hooks: Hooks) {
             UnhookWindowsHookEx(hooks.mouse);
         }
         MAIN_HWND.store(0, Ordering::SeqCst);
-        EMERGENCY_ENABLED.store(false, Ordering::SeqCst);
+        store_emergency(None);
+        EMERGENCY_KEY_DOWN.store(false, Ordering::SeqCst);
         MODIFIERS.store(0, Ordering::SeqCst);
         EMERGENCY_SENT.store(false, Ordering::SeqCst);
     }
@@ -125,11 +141,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         _ => {}
     }
 
-    if is_down && vk == VK_F12 && EMERGENCY_ENABLED.load(Ordering::SeqCst) {
-        let modifiers = MODIFIERS.load(Ordering::SeqCst);
-        if modifiers & CTRL_BITS != 0
-            && modifiers & ALT_BITS != 0
-            && modifiers & SHIFT_BITS != 0
+    if u32::from(Hotkey::normalize_win_vk(vk)) == EMERGENCY_VK.load(Ordering::SeqCst) && vk != 0 {
+        // 只接受主键新一次按下。要求的修饰键都按住即可，多按也算。
+        if is_up {
+            EMERGENCY_KEY_DOWN.store(false, Ordering::Relaxed);
+        } else if is_down
+            && !EMERGENCY_KEY_DOWN.swap(true, Ordering::Relaxed)
+            && emergency_modifiers_held()
             && !EMERGENCY_SENT.swap(true, Ordering::SeqCst)
         {
             let hwnd = MAIN_HWND.load(Ordering::SeqCst);
@@ -149,6 +167,37 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     } else {
         1
     }
+}
+
+fn store_emergency(emergency: Option<Hotkey>) {
+    match emergency {
+        Some(hotkey) => {
+            EMERGENCY_VK.store(u32::from(hotkey.vk), Ordering::SeqCst);
+            let mut need = 0;
+            if hotkey.ctrl {
+                need |= NEED_CTRL;
+            }
+            if hotkey.alt {
+                need |= NEED_ALT;
+            }
+            if hotkey.shift {
+                need |= NEED_SHIFT;
+            }
+            EMERGENCY_NEED.store(need, Ordering::SeqCst);
+        }
+        None => {
+            EMERGENCY_VK.store(0, Ordering::SeqCst);
+            EMERGENCY_NEED.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+fn emergency_modifiers_held() -> bool {
+    let modifiers = MODIFIERS.load(Ordering::SeqCst);
+    let need = EMERGENCY_NEED.load(Ordering::SeqCst);
+    ((need & NEED_CTRL) == 0 || (modifiers & CTRL_BITS) != 0)
+        && ((need & NEED_ALT) == 0 || (modifiers & ALT_BITS) != 0)
+        && ((need & NEED_SHIFT) == 0 || (modifiers & SHIFT_BITS) != 0)
 }
 
 fn modifier_bit(vk: u16) -> Option<u32> {
@@ -178,16 +227,58 @@ fn modifier_generic(vk: u16) -> u32 {
 /// 进入休息时，把已经按住的修饰键也纳入识别，避免钩子安装前按下的 Ctrl/Alt/Shift 丢失。
 fn initial_modifiers() -> u32 {
     let mut modifiers = 0;
-    unsafe {
-        if GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000 != 0 {
-            modifiers |= CTRL_GENERIC;
-        }
-        if GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000 != 0 {
-            modifiers |= ALT_GENERIC;
-        }
-        if GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000 != 0 {
-            modifiers |= SHIFT_GENERIC;
+    for (vk, bit) in [
+        (VK_LCONTROL, CTRL_LEFT),
+        (VK_RCONTROL, CTRL_RIGHT),
+        (VK_LMENU, ALT_LEFT),
+        (VK_RMENU, ALT_RIGHT),
+        (VK_LSHIFT, SHIFT_LEFT),
+        (VK_RSHIFT, SHIFT_RIGHT),
+    ] {
+        if key_is_down(vk) {
+            modifiers |= bit;
         }
     }
     modifiers
+}
+
+fn key_is_down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_emergency_key_requires_release_then_press() {
+        let hotkey = Hotkey::parse("Ctrl+Alt+B").unwrap();
+        // 模拟“立即休息”触发时组合键已经按住。直接调用回调，不安装系统钩子。
+        LOCKED.store(true, Ordering::SeqCst);
+        store_emergency(Some(hotkey));
+        MODIFIERS.store(CTRL_LEFT | ALT_RIGHT | SHIFT_LEFT, Ordering::SeqCst);
+        EMERGENCY_KEY_DOWN.store(true, Ordering::SeqCst);
+        EMERGENCY_SENT.store(false, Ordering::SeqCst);
+
+        let key = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(hotkey.vk),
+            scanCode: 0,
+            flags: 0,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        let data = (&key as *const KBDLLHOOKSTRUCT) as LPARAM;
+        unsafe {
+            keyboard_proc(0, WM_SYSKEYDOWN as WPARAM, data);
+            assert!(!EMERGENCY_SENT.load(Ordering::SeqCst));
+            keyboard_proc(0, WM_SYSKEYUP as WPARAM, data);
+            keyboard_proc(0, WM_SYSKEYDOWN as WPARAM, data);
+            assert!(EMERGENCY_SENT.load(Ordering::SeqCst));
+        }
+        LOCKED.store(false, Ordering::SeqCst);
+        store_emergency(None);
+        MODIFIERS.store(0, Ordering::SeqCst);
+        EMERGENCY_KEY_DOWN.store(false, Ordering::SeqCst);
+        EMERGENCY_SENT.store(false, Ordering::SeqCst);
+    }
 }

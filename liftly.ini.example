@@ -14,8 +14,17 @@ warn_seconds = 60
 # 锁屏期间暂停计时，解锁或睡眠唤醒后是否重新开始一个完整工作周期
 reset_on_unlock = true
 
-# 是否允许同时按住 Ctrl、Alt、Shift（左右均可）再按 F12 紧急解锁
+# 是否允许使用紧急解锁组合键
 emergency_unlock = true
+
+# 紧急解锁组合键，默认 Ctrl+Alt+Shift+F12；至少包含 Ctrl 或 Alt，不能写 none
+emergency_hotkey = Ctrl+Alt+Shift+F12
+
+# 立即休息的全局热键；none 表示不设置，默认不占用组合键
+hotkey_break_now = none
+
+# 暂停或继续的全局热键；none 表示不设置，不能与立即休息相同
+hotkey_toggle_pause = none
 
 # 是否显示桌面倒计时气泡
 show_bubble = true
@@ -31,3 +40,10 @@ bubble_theme = green
 
 # 界面语言：auto（跟随 Windows 显示语言）/ zh / en；全部界面随此设置切换，可在设置窗口修改
 language = auto
+
+# 锁屏背景：dark（默认深色）/ navy / forest / warm / purple
+overlay_theme = dark
+
+# 锁屏背景图片。双引号路径，或 none 表示不用图片。
+# 路径里的 # 或 ; 必须写在引号内；程序写回时总会加引号。引号后的内容才是行尾注释。
+overlay_image = "none"
