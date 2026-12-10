@@ -96,6 +96,75 @@ pub fn bubble_text_width(width: i32, dpi: u32) -> i32 {
         .max(0)
 }
 
+/// 气泡圆角在基准高度下的半径（96 DPI 逻辑像素）。
+pub const BUBBLE_BASE_RADIUS: i32 = 6;
+
+/// 按窗口实际高度等比计算圆角半径，至少为 1。命中测试和绘制共用这一个函数。
+pub fn bubble_radius(height: i32) -> i32 {
+    (BUBBLE_BASE_RADIUS.saturating_mul(height) / BUBBLE_BASE_HEIGHT).max(1)
+}
+
+/// 像素 `(px, py)` 被 `width`×`height` 圆角矩形覆盖的比例：0 为完全在外，255 为完全在内。
+///
+/// 取像素中心 `(px + 0.5, py + 0.5)` 到圆角矩形边界的有向距离，在边界附近约 1 像素内线性过渡，
+/// 得到抗锯齿边缘。`inset` 把四边同时向内收缩，半径变为 `radius - inset`（最小 0），用来求边框内沿。
+pub fn rounded_rect_coverage(
+    px: i32,
+    py: i32,
+    width: i32,
+    height: i32,
+    radius: i32,
+    inset: i32,
+) -> u8 {
+    let inset = inset.max(0);
+    let inner_width = f64::from(width) - 2.0 * f64::from(inset);
+    let inner_height = f64::from(height) - 2.0 * f64::from(inset);
+    if inner_width <= 0.0 || inner_height <= 0.0 {
+        return 0;
+    }
+    let half_width = inner_width / 2.0;
+    let half_height = inner_height / 2.0;
+    let radius = f64::from(radius.saturating_sub(inset).max(0))
+        .min(half_width)
+        .min(half_height);
+    // 以收缩后矩形的中心为原点，四个角因此天然对称。
+    let x = f64::from(px) + 0.5 - f64::from(inset) - half_width;
+    let y = f64::from(py) + 0.5 - f64::from(inset) - half_height;
+    let qx = x.abs() - (half_width - radius);
+    let qy = y.abs() - (half_height - radius);
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    let distance = outside + inside - radius;
+    let coverage = (0.5 - distance).clamp(0.0, 1.0);
+    (coverage * 255.0).round() as u8
+}
+
+/// 合成一个预乘 alpha 的 32 位像素 `0xAARRGGBB`（与 32 位 DIB 的 BGRA 字节序一致）。
+///
+/// `content` 为已画内容的 `0x00RRGGBB`；按边框内沿覆盖率 `inner` 在边框色和内容之间插值；
+/// 像素 alpha 为外沿覆盖率 `outer` 乘整体透明度 `alpha`，最后对颜色通道做预乘。
+pub fn bubble_pixel(content: u32, border: (u8, u8, u8), outer: u8, inner: u8, alpha: u8) -> u32 {
+    let alpha = mul_div_255(outer, alpha);
+    if alpha == 0 {
+        return 0;
+    }
+    let channel = |shift: u32, border: u8| {
+        let content = ((content >> shift) & 0xff) as u8;
+        let mixed = lerp_255(border, content, inner);
+        u32::from(mul_div_255(mixed, alpha)) << shift
+    };
+    (u32::from(alpha) << 24) | channel(16, border.0) | channel(8, border.1) | channel(0, border.2)
+}
+
+fn mul_div_255(a: u8, b: u8) -> u8 {
+    ((u32::from(a) * u32::from(b) + 127) / 255) as u8
+}
+
+fn lerp_255(from: u8, to: u8, t: u8) -> u8 {
+    let t = u32::from(t);
+    ((u32::from(from) * (255 - t) + u32::from(to) * t + 127) / 255) as u8
+}
+
 /// 气泡配色，均为 RGB 三元组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BubblePalette {
@@ -793,6 +862,131 @@ mod tests {
         assert_eq!(paused.border, (199, 162, 91));
         assert_eq!(paused.countdown, (43, 82, 43));
         assert_eq!(paused.status, (143, 99, 27));
+    }
+
+    fn coverage(x: i32, y: i32, width: i32, height: i32, inset: i32) -> u8 {
+        rounded_rect_coverage(x, y, width, height, bubble_radius(height), inset)
+    }
+
+    fn partial_pixels(width: i32, height: i32) -> usize {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let value = coverage(x, y, width, height, 0);
+                value > 0 && value < 255
+            })
+            .count()
+    }
+
+    #[test]
+    fn bubble_radius_matches_base_radius_at_base_height() {
+        assert_eq!(bubble_radius(BUBBLE_BASE_HEIGHT), 6);
+        assert_eq!(bubble_radius(BUBBLE_BASE_HEIGHT * 3), 18);
+        assert_eq!(bubble_radius(1), 1);
+    }
+
+    #[test]
+    fn coverage_is_full_at_center_and_empty_at_outer_corners() {
+        let (width, height) = bubble_size(96, 100);
+        assert_eq!(coverage(width / 2, height / 2, width, height, 0), 255);
+        for (x, y) in [
+            (0, 0),
+            (width - 1, 0),
+            (0, height - 1),
+            (width - 1, height - 1),
+        ] {
+            assert_eq!(coverage(x, y, width, height, 0), 0, "x={x} y={y}");
+        }
+    }
+
+    #[test]
+    fn coverage_keeps_straight_edge_outer_pixels_opaque() {
+        let (width, height) = bubble_size(96, 100);
+        let (mid_x, mid_y) = (width / 2, height / 2);
+        for (x, y) in [
+            (mid_x, 0),
+            (mid_x, height - 1),
+            (0, mid_y),
+            (width - 1, mid_y),
+        ] {
+            assert_eq!(coverage(x, y, width, height, 0), 255, "x={x} y={y}");
+        }
+    }
+
+    #[test]
+    fn coverage_has_antialiased_values_on_corner_arc() {
+        let (width, height) = bubble_size(96, 100);
+        let radius = bubble_radius(height);
+        let has_partial = (0..radius)
+            .flat_map(|y| (0..radius).map(move |x| (x, y)))
+            .map(|(x, y)| coverage(x, y, width, height, 0))
+            .any(|value| value > 0 && value < 255);
+        assert!(has_partial);
+    }
+
+    #[test]
+    fn coverage_is_symmetric_across_four_corners() {
+        for scale in [50, 100, 200, 300] {
+            let (width, height) = bubble_size(96, scale);
+            for inset in [0, 1, 3] {
+                for y in 0..height {
+                    for x in 0..width {
+                        let value = coverage(x, y, width, height, inset);
+                        let mirrored_x = coverage(width - 1 - x, y, width, height, inset);
+                        let mirrored_y = coverage(x, height - 1 - y, width, height, inset);
+                        assert_eq!(value, mirrored_x, "scale={scale} inset={inset} x={x} y={y}");
+                        assert_eq!(value, mirrored_y, "scale={scale} inset={inset} x={x} y={y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn larger_bubble_has_more_antialiased_pixels() {
+        let (width, height) = bubble_size(96, 100);
+        let normal = partial_pixels(width, height);
+        let (width, height) = bubble_size(96, 300);
+        let large = partial_pixels(width, height);
+        assert!(normal > 0);
+        assert!(large > normal, "normal={normal} large={large}");
+    }
+
+    #[test]
+    fn inset_coverage_marks_border_inner_edge() {
+        let (width, height) = bubble_size(96, 100);
+        let radius = bubble_radius(height);
+        // 收缩 1 像素后，直边最外圈像素落在内沿之外，第二圈完全在内。
+        assert_eq!(coverage(width / 2, 0, width, height, 1), 0);
+        assert_eq!(coverage(width / 2, 1, width, height, 1), 255);
+        // 收缩量超过半径时半径归零，收缩到没有面积时覆盖率为 0。
+        assert_eq!(
+            coverage(width / 2, height / 2, width, height, radius + 2),
+            255
+        );
+        assert_eq!(coverage(0, 0, width, height, width), 0);
+    }
+
+    #[test]
+    fn bubble_pixel_blends_border_and_premultiplies() {
+        let border = (115, 181, 83);
+        let content = 0x00EF_F8E1;
+        assert_eq!(bubble_pixel(content, border, 0, 255, 248), 0);
+        assert_eq!(bubble_pixel(content, border, 255, 255, 255), 0xFFEF_F8E1);
+        assert_eq!(bubble_pixel(content, border, 255, 0, 255), 0xFF73_B553);
+        let half = bubble_pixel(content, border, 255, 128, 255);
+        let red = (half >> 16) & 0xff;
+        assert!(red > 115 && red < 239, "red={red}");
+        for outer in [0u8, 1, 64, 128, 200, 255] {
+            for inner in [0u8, 77, 255] {
+                let pixel = bubble_pixel(content, border, outer, inner, 248);
+                let alpha = pixel >> 24;
+                assert!(alpha <= 248);
+                for shift in [0, 8, 16] {
+                    assert!((pixel >> shift) & 0xff <= alpha, "pixel={pixel:#010x}");
+                }
+            }
+        }
     }
 
     fn rgb_sum((red, green, blue): (u8, u8, u8)) -> u16 {

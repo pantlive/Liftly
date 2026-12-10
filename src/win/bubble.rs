@@ -1,31 +1,33 @@
 //! 桌面倒计时气泡。单行圆角卡片，可拖动、拖边缩放、切换皮肤并按显示器工作区夹取。
+//! 用 32 位预乘 alpha 位图和 `UpdateLayeredWindow` 绘制，圆角与边框按像素覆盖率抗锯齿，
+//! 放大后边缘仍然平滑，也不会出现颜色键带来的粉边。
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Once;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    FillRgn, FrameRgn, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow,
-    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HDC,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-    TRANSPARENT,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GdiFlush, GetDC, GetMonitorInfoW, MonitorFromRect,
+    MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx, GetClientRect, GetCursorPos,
-    GetSystemMetrics, GetWindowRect, IsWindow, LoadCursorW, PostMessageW, RegisterClassW,
-    SetCursor, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    DI_NORMAL, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx, GetCursorPos, GetSystemMetrics,
+    GetWindowRect, IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, DI_NORMAL, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use super::{wide, AppIcon};
@@ -33,7 +35,7 @@ use crate::config::BubbleTheme;
 use crate::view::{self, BubbleRect, ResizeEdge, WorkArea};
 
 const BUBBLE_CLASS: &str = "Liftly.CountdownBubble";
-const BASE_RADIUS: i32 = 6;
+/// 卡片整体不透明度，在逐像素处理时乘进每个像素的 alpha。
 const ALPHA: u8 = 248;
 const DRAG_THRESHOLD: i32 = 3;
 
@@ -95,13 +97,8 @@ impl Bubble {
             }
             BUBBLE_HWND.store(hwnd as isize, Ordering::SeqCst);
             unsafe {
-                // 颜色键让圆角外的区域完全透明，整体 alpha 再提供半透明卡片效果。
-                if SetLayeredWindowAttributes(hwnd, key_color(), ALPHA, LWA_ALPHA | LWA_COLORKEY)
-                    == 0
-                {
-                    // 极旧系统不支持组合标志时至少保留圆角透明，卡片改为不透明。
-                    SetLayeredWindowAttributes(hwnd, key_color(), 0, LWA_COLORKEY);
-                }
+                // 不调用 SetLayeredWindowAttributes：调用后 UpdateLayeredWindow 会失败。
+                // 圆角外的透明和卡片的半透明都由 render 写入的逐像素 alpha 提供。
                 // 创建时按系统 DPI 估算；再按窗口实际 DPI 和用户缩放校正尺寸、边距和保存位置。
                 let rect = view::bubble_rect(
                     dpi_for_window(hwnd),
@@ -121,6 +118,8 @@ impl Bubble {
                 if saved.is_some_and(|position| position != (rect.x, rect.y)) {
                     notify_moved(hwnd);
                 }
+                // 分层窗口在第一次提交位图前不可见，先绘制再显示。
+                render(hwnd);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             self.failed = false;
@@ -138,7 +137,7 @@ impl Bubble {
         }
 
         unsafe {
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            render(hwnd);
         }
         true
     }
@@ -153,7 +152,7 @@ impl Bubble {
             if clamp_window(hwnd) {
                 notify_moved(hwnd);
             }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            render(hwnd);
         }
     }
 
@@ -253,7 +252,11 @@ unsafe extern "system" fn bubble_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_PAINT => {
-            paint(hwnd);
+            // UpdateLayeredWindow 提交的窗口一般收不到 WM_PAINT；收到时确认失效区并重新提交一次兜底。
+            let mut paint_struct: PAINTSTRUCT = std::mem::zeroed();
+            BeginPaint(hwnd, &mut paint_struct);
+            EndPaint(hwnd, &paint_struct);
+            render(hwnd);
             0
         }
         WM_ERASEBKGND => 1,
@@ -290,7 +293,7 @@ unsafe extern "system" fn bubble_wnd_proc(
             if clamp_window(hwnd) {
                 notify_moved(hwnd);
             }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            render(hwnd);
             0
         }
         WM_CLOSE => {
@@ -322,7 +325,7 @@ unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     if x < 0 || y < 0 || x >= width || y >= height {
         return HTTRANSPARENT as LRESULT;
     }
-    let radius = radius_for(height);
+    let radius = view::bubble_radius(height);
     if outside_rounded_corners(x, y, width, height, radius) {
         HTTRANSPARENT as LRESULT
     } else {
@@ -498,7 +501,7 @@ unsafe fn resize_to_cursor(hwnd: HWND) {
     };
     let (x, y) = view::resized_origin(edge, start, width, height);
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
-    InvalidateRect(hwnd, std::ptr::null(), 0);
+    render(hwnd);
 }
 
 /// 结束拖动或缩放；松开鼠标时先把窗口夹回最近显示器的工作区，再通知主窗口保存。
@@ -568,6 +571,9 @@ unsafe fn clamp_window(hwnd: HWND) -> bool {
         || rect.bottom.saturating_sub(rect.top) != height;
     if x != rect.left || y != rect.top || resized {
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+        if resized {
+            render(hwnd);
+        }
     }
     x != rect.left || y != rect.top
 }
@@ -660,6 +666,7 @@ unsafe fn apply_new_scale(hwnd: HWND, saved: Option<(i32, i32)>) {
         }
     };
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+    render(hwnd);
     if notify {
         notify_moved(hwnd);
     }
@@ -719,68 +726,128 @@ fn primary_work_area() -> WorkArea {
     }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut paint_struct: PAINTSTRUCT = std::mem::zeroed();
-    let hdc = BeginPaint(hwnd, &mut paint_struct);
-    if hdc.is_null() {
+/// 绘制整张气泡并提交给分层窗口。
+///
+/// 先在 32 位自上而下的 DIB 上用 GDI 画出不透明的背景、文字和图标，再逐像素按圆角覆盖率
+/// 混入边框色、写入 alpha 并预乘，最后用 `UpdateLayeredWindow` 提交。GDI 绘制会把 alpha
+/// 写成 0，所以文字和图标必须在逐像素处理之前画完，由逐像素处理统一覆盖 alpha。
+unsafe fn render(hwnd: HWND) {
+    let mut window: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut window) == 0 {
         return;
     }
-
-    let mut client: RECT = std::mem::zeroed();
-    if GetClientRect(hwnd, &mut client) == 0 {
-        EndPaint(hwnd, &paint_struct);
-        return;
-    }
-    let width = client.right.saturating_sub(client.left);
-    let height = client.bottom.saturating_sub(client.top);
+    let width = window.right.saturating_sub(window.left);
+    let height = window.bottom.saturating_sub(window.top);
     if width <= 0 || height <= 0 {
-        EndPaint(hwnd, &paint_struct);
         return;
     }
 
-    let memory_dc = CreateCompatibleDC(hdc);
-    if memory_dc.is_null() {
-        EndPaint(hwnd, &paint_struct);
+    let screen_dc = GetDC(std::ptr::null_mut());
+    if screen_dc.is_null() {
         return;
     }
-    let bitmap = CreateCompatibleBitmap(hdc, width, height);
-    if bitmap.is_null() {
+    let memory_dc = CreateCompatibleDC(screen_dc);
+    if memory_dc.is_null() {
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        return;
+    }
+
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    // 负高度表示自上而下，像素行顺序与窗口坐标一致。
+    info.bmiHeader.biHeight = height.saturating_neg();
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(
+        memory_dc,
+        &info,
+        DIB_RGB_COLORS,
+        &mut bits,
+        std::ptr::null_mut(),
+        0,
+    );
+    if bitmap.is_null() || bits.is_null() {
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
         DeleteDC(memory_dc);
-        EndPaint(hwnd, &paint_struct);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
         return;
     }
     let old_bitmap = SelectObject(memory_dc, bitmap);
 
-    let key = CreateSolidBrush(key_color());
-    if !key.is_null() {
-        FillRect(memory_dc, &client, key);
-        DeleteObject(key);
-    }
-
-    let radius = radius_for(height);
-    // GDI 接收的是圆角椭圆的直径，与命中测试使用同一个半径。
-    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
     let paused = PAUSED.load(Ordering::SeqCst);
     let palette =
         view::bubble_palette(theme_from_code(BUBBLE_THEME.load(Ordering::SeqCst)), paused);
-    let background_color = rgb_tuple(palette.background);
-    let border = rgb_tuple(palette.border);
     let dpi = effective_dpi(hwnd);
-    let scaled = |value| view::scale_for_dpi(value, dpi);
+    draw_content(memory_dc, width, height, dpi, paused, palette);
+    // 直接读写 DIB 像素前，确保 GDI 已完成全部绘制。
+    GdiFlush();
 
-    if !region.is_null() {
-        let background = CreateSolidBrush(background_color);
-        if !background.is_null() {
-            FillRgn(memory_dc, region, background);
-            DeleteObject(background);
-        }
-        let border_brush = CreateSolidBrush(border);
-        if !border_brush.is_null() {
-            let border_width = scaled(1).max(1);
-            FrameRgn(memory_dc, region, border_brush, border_width, border_width);
-            DeleteObject(border_brush);
-        }
-        DeleteObject(region);
+    let pixels =
+        std::slice::from_raw_parts_mut(bits.cast::<u32>(), width as usize * height as usize);
+    let radius = view::bubble_radius(height);
+    let border_width = view::scale_for_dpi(1, dpi).max(1);
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let x = (index % width as usize) as i32;
+        let y = (index / width as usize) as i32;
+        let outer = view::rounded_rect_coverage(x, y, width, height, radius, 0);
+        let inner = if outer == 0 {
+            0
+        } else {
+            view::rounded_rect_coverage(x, y, width, height, radius, border_width)
+        };
+        *pixel = view::bubble_pixel(*pixel & 0x00ff_ffff, palette.border, outer, inner, ALPHA);
+    }
+
+    let position = POINT {
+        x: window.left,
+        y: window.top,
+    };
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let source = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    UpdateLayeredWindow(
+        hwnd, screen_dc, &position, &size, memory_dc, &source, 0, &blend, ULW_ALPHA,
+    );
+
+    SelectObject(memory_dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memory_dc);
+    ReleaseDC(std::ptr::null_mut(), screen_dc);
+}
+
+/// 在内存 DC 上画不透明的背景、倒计时文字和右侧图标；圆角与边框由 [`render`] 逐像素处理。
+unsafe fn draw_content(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    paused: bool,
+    palette: view::BubblePalette,
+) {
+    let scaled = |value| view::scale_for_dpi(value, dpi);
+    let background = CreateSolidBrush(rgb_tuple(palette.background));
+    if !background.is_null() {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        FillRect(hdc, &full, background);
+        DeleteObject(background);
     }
 
     // 文字和右侧品牌图标分别占用固定区域，最长配置倒计时 600:00 也能完整显示。
@@ -806,7 +873,7 @@ unsafe fn paint(hwnd: HWND) {
         bottom: height - scaled(2),
     };
     draw_text(
-        memory_dc,
+        hdc,
         &text,
         &text_rect,
         font_size,
@@ -818,7 +885,7 @@ unsafe fn paint(hwnd: HWND) {
     let icon = AppIcon::load(icon_size, icon_size);
     if !icon.handle.is_null() {
         DrawIconEx(
-            memory_dc,
+            hdc,
             icon_left,
             (height - icon_size) / 2,
             icon.handle,
@@ -829,17 +896,6 @@ unsafe fn paint(hwnd: HWND) {
             DI_NORMAL,
         );
     }
-
-    BitBlt(hdc, 0, 0, width, height, memory_dc, 0, 0, SRCCOPY);
-
-    SelectObject(memory_dc, old_bitmap);
-    DeleteObject(bitmap);
-    DeleteDC(memory_dc);
-    EndPaint(hwnd, &paint_struct);
-}
-
-fn radius_for(height: i32) -> i32 {
-    (BASE_RADIUS * height / view::BUBBLE_BASE_HEIGHT).max(1)
 }
 
 unsafe fn draw_text(hdc: HDC, text: &str, rect: &RECT, size: i32, weight: i32, color: u32) {
@@ -884,10 +940,6 @@ unsafe fn draw_text(hdc: HDC, text: &str, rect: &RECT, size: i32, weight: i32, c
 
     SelectObject(hdc, old_font);
     DeleteObject(font);
-}
-
-const fn key_color() -> u32 {
-    rgb(255, 0, 255)
 }
 
 const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
