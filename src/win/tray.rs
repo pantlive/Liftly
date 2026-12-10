@@ -36,6 +36,7 @@ pub enum MenuAction {
     SetBreak(u32),
     SetWarn(u32),
     OpenSettings,
+    CheckUpdate,
     Exit,
 }
 
@@ -50,12 +51,14 @@ const ID_BUBBLE_THEME_BASE: usize = 500;
 const ID_OVERLAY_THEME_BASE: usize = 600;
 const ID_CHOOSE_OVERLAY_IMAGE: usize = 650;
 const ID_CLEAR_OVERLAY_IMAGE: usize = 651;
+const ID_CHECK_UPDATE: usize = 700;
 
 pub struct Tray {
     nid: NOTIFYICONDATAW,
     _icon: AppIcon,
     added: bool,
     last_tip: String,
+    update_balloon: bool,
 }
 
 impl Tray {
@@ -78,6 +81,7 @@ impl Tray {
             _icon: icon,
             added: false,
             last_tip: tip.to_owned(),
+            update_balloon: false,
         };
         tray.add();
         tray
@@ -96,6 +100,7 @@ impl Tray {
     /// Explorer 重启后重新添加图标。
     pub fn readd(&mut self) {
         self.added = false;
+        self.update_balloon = false;
         self.add();
     }
 
@@ -131,7 +136,20 @@ impl Tray {
         self.nid.uFlags = NIF_INFO;
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.nid) } != 0;
         self.nid.uFlags = base_flags();
+        if ok {
+            self.update_balloon = false;
+        }
         ok
+    }
+
+    pub fn update_balloon(&mut self, title: &str, text: &str) -> bool {
+        let shown = self.balloon(title, text);
+        self.update_balloon = shown;
+        shown
+    }
+
+    pub fn take_update_balloon_click(&mut self) -> bool {
+        std::mem::take(&mut self.update_balloon)
     }
 
     pub fn remove(&mut self) {
@@ -170,7 +188,12 @@ fn copy_wide(dst: &mut [u16], text: &str) {
 }
 
 /// 在鼠标位置弹出右键菜单；菜单期间的输入由系统模态循环处理。
-pub fn show_menu(hwnd: HWND, paused: bool, cfg: &Config) -> Option<MenuAction> {
+pub fn show_menu(
+    hwnd: HWND,
+    paused: bool,
+    cfg: &Config,
+    update: &(String, bool),
+) -> Option<MenuAction> {
     let lang = i18n::current();
     unsafe {
         let menu = CreatePopupMenu();
@@ -253,6 +276,13 @@ pub fn show_menu(hwnd: HWND, paused: bool, cfg: &Config) -> Option<MenuAction> {
             ID_SETTINGS,
             wide(i18n::tr(lang, Msg::TraySettings)).as_ptr(),
         );
+        let update_flags = MF_STRING | if update.1 { MF_GRAYED } else { 0 };
+        AppendMenuW(
+            menu,
+            update_flags,
+            ID_CHECK_UPDATE,
+            wide(&update.0).as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_EXIT, exit_text.as_ptr());
 
@@ -280,6 +310,7 @@ pub fn show_menu(hwnd: HWND, paused: bool, cfg: &Config) -> Option<MenuAction> {
             ID_RESTART => Some(MenuAction::Restart),
             ID_TOGGLE_BUBBLE => Some(MenuAction::ToggleBubble),
             ID_SETTINGS | 199 | 299 | 399 => Some(MenuAction::OpenSettings),
+            ID_CHECK_UPDATE => Some(MenuAction::CheckUpdate),
             ID_EXIT => Some(MenuAction::Exit),
             id if (100..100 + WORK_PRESETS.len()).contains(&id) => {
                 Some(MenuAction::SetWork(WORK_PRESETS[id - 100]))

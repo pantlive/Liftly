@@ -142,6 +142,7 @@ pub struct ConfigPatch {
     pub warn_seconds: Option<u32>,
     pub reset_on_unlock: Option<bool>,
     pub emergency_unlock: Option<bool>,
+    pub check_update: Option<bool>,
     pub show_bubble: Option<bool>,
     pub bubble_position: Option<BubblePosition>,
     pub bubble_scale: Option<u32>,
@@ -165,6 +166,7 @@ impl ConfigPatch {
             "warn_seconds" => self.warn_seconds.is_some(),
             "reset_on_unlock" => self.reset_on_unlock.is_some(),
             "emergency_unlock" => self.emergency_unlock.is_some(),
+            "check_update" => self.check_update.is_some(),
             "show_bubble" => self.show_bubble.is_some(),
             "bubble_position" => self.bubble_position.is_some(),
             "bubble_scale" => self.bubble_scale.is_some(),
@@ -193,7 +195,7 @@ pub fn merge_into_ini(original: &str, patch: &ConfigPatch) -> Result<String, Str
 }
 
 /// 写回 INI 时使用的已知键及其注释，顺序与配置文件一致。
-const INI_KEYS: [&str; 15] = [
+const INI_KEYS: [&str; 16] = [
     "work_minutes",
     "break_minutes",
     "warn_seconds",
@@ -209,9 +211,10 @@ const INI_KEYS: [&str; 15] = [
     "language",
     "overlay_theme",
     "overlay_image",
+    "check_update",
 ];
 
-const INI_COMMENTS: [&str; 15] = [
+const INI_COMMENTS: [&str; 16] = [
     "# 工作时长（分钟），1-600",
     "# 休息时长（分钟），1-120",
     "# 锁定前提醒秒数，0-600；0 表示不提醒",
@@ -227,6 +230,7 @@ const INI_COMMENTS: [&str; 15] = [
     "# 界面语言：auto/zh/en",
     "# 锁屏背景：dark/navy/forest/warm/purple",
     "# 锁屏图片：双引号路径或 none；含 # 或 ; 时必须加引号，写回时总会加引号",
+    "# 是否自动检查 GitHub Release 更新",
 ];
 
 /// 配置校验错误；`Display` 固定输出中文，界面按当前语言调用 [`ConfigError::message`]。
@@ -271,6 +275,7 @@ pub struct Config {
     pub warn_seconds: u32,
     pub reset_on_unlock: bool,
     pub emergency_unlock: bool,
+    pub check_update: bool,
     pub show_bubble: bool,
     pub bubble_position: BubblePosition,
     pub bubble_scale: u32,
@@ -292,6 +297,7 @@ impl Default for Config {
             warn_seconds: 60,
             reset_on_unlock: true,
             emergency_unlock: true,
+            check_update: true,
             show_bubble: true,
             bubble_position: BubblePosition::Auto,
             bubble_scale: 100,
@@ -316,6 +322,7 @@ impl Config {
         )?;
         cfg.reset_on_unlock = patch.reset_on_unlock.unwrap_or(self.reset_on_unlock);
         cfg.emergency_unlock = patch.emergency_unlock.unwrap_or(self.emergency_unlock);
+        cfg.check_update = patch.check_update.unwrap_or(self.check_update);
         cfg.show_bubble = patch.show_bubble.unwrap_or(self.show_bubble);
         cfg.bubble_position = patch.bubble_position.unwrap_or(self.bubble_position);
         if let Some(scale) = patch.bubble_scale {
@@ -425,6 +432,11 @@ impl Config {
             "emergency_unlock" => {
                 if let Some(v) = parse_bool(value) {
                     self.emergency_unlock = v;
+                }
+            }
+            "check_update" => {
+                if let Some(v) = parse_bool(value) {
+                    self.check_update = v;
                 }
             }
             "show_bubble" => {
@@ -581,8 +593,10 @@ impl Config {
                 continue;
             }
             // 这些键只有用户明确修改时才补写，避免保存其他设置时打扰手改的配置。
-            if matches!(*key, "language" | "overlay_theme" | "overlay_image")
-                && patch.is_some_and(|patch| !patch.changes(key))
+            if matches!(
+                *key,
+                "language" | "overlay_theme" | "overlay_image" | "check_update"
+            ) && patch.is_some_and(|patch| !patch.changes(key))
             {
                 continue;
             }
@@ -610,6 +624,7 @@ impl Config {
             "warn_seconds" => self.warn_seconds.to_string(),
             "reset_on_unlock" => self.reset_on_unlock.to_string(),
             "emergency_unlock" => self.emergency_unlock.to_string(),
+            "check_update" => self.check_update.to_string(),
             "show_bubble" => self.show_bubble.to_string(),
             "bubble_position" => match self.bubble_position {
                 BubblePosition::Auto => "auto".to_owned(),
@@ -1265,6 +1280,7 @@ mod tests {
             warn_seconds: 59,
             reset_on_unlock: false,
             emergency_unlock: false,
+            check_update: false,
             show_bubble: true,
             bubble_position: BubblePosition::At(-500, 20),
             bubble_scale: 150,
@@ -1286,6 +1302,35 @@ mod tests {
         assert!(text.contains("overlay_theme = purple"));
         assert!(text.contains(r#"overlay_image = "D:\背景\a#b;c d.png""#));
         assert_eq!(Config::parse_ini(&text), cfg);
+    }
+
+    #[test]
+    fn update_check_defaults_on_and_can_be_saved_without_rewriting_other_keys() {
+        let original = "# 工作时长\nwork_minutes = 37\n";
+        assert!(Config::parse_ini(original).check_update);
+        assert!(Config::parse_ini("check_update = invalid").check_update);
+
+        let saved = merge_into_ini(
+            original,
+            &ConfigPatch {
+                check_update: Some(false),
+                ..ConfigPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(saved.starts_with(original));
+        assert!(saved.contains("check_update = false"));
+        assert!(!Config::parse_ini(&saved).check_update);
+
+        let unrelated = merge_into_ini(
+            original,
+            &ConfigPatch {
+                work_minutes: Some(40),
+                ..ConfigPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(!unrelated.contains("check_update"));
     }
 
     #[test]
@@ -1496,7 +1541,7 @@ mod tests {
         assert!(text.contains("emergency_hotkey = Ctrl+Shift+K\n"));
         assert!(text.contains("hotkey_break_now = Alt+Pause\n"));
         assert!(text.contains("hotkey_toggle_pause = Ctrl+Left\n"));
-        assert_eq!(INI_KEYS.len(), 15);
+        assert_eq!(INI_KEYS.len(), 16);
         assert_eq!(Config::parse_ini(&text), cfg);
 
         let original = "work_minutes = 37\nbreak_minutes = 5\n";
