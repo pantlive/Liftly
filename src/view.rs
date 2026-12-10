@@ -1,6 +1,6 @@
-//! 仅包含可跨平台测试的展示逻辑，供 Windows 倒计时气泡使用。
+//! 仅包含可跨平台测试的展示逻辑，供 Windows 倒计时气泡和锁屏遮罩使用。
 
-use crate::config::{BubbleTheme, BUBBLE_SCALE_RANGE};
+use crate::config::{BubbleTheme, OverlayTheme, BUBBLE_SCALE_RANGE};
 use crate::schedule::Phase;
 
 /// 倒计时气泡在 96 DPI 下的基准宽度。单行布局下文字区为 134−9−22−4−9＝90，仍能完整显示最长倒计时。
@@ -239,6 +239,96 @@ pub fn bubble_palette(theme: BubbleTheme, paused: bool) -> BubblePalette {
             status: (158, 78, 102),
         },
     }
+}
+
+/// 锁屏遮罩的背景、标题、倒计时和提示颜色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayPalette {
+    pub background: (u8, u8, u8),
+    pub title: (u8, u8, u8),
+    pub countdown: (u8, u8, u8),
+    pub hint: (u8, u8, u8),
+}
+
+/// 图片上的配色遮罩不透明度，140/255 约为 55%。
+pub const OVERLAY_IMAGE_ALPHA: u8 = 140;
+/// 文字周围叠加黑色，确保在纯白图片上也能达到 4.5 的对比度。
+pub const OVERLAY_TEXT_ALPHA: u8 = 192;
+
+/// 按锁屏配色返回四色。`Dark` 与原先写死的遮罩颜色一致。
+pub fn overlay_palette(theme: OverlayTheme) -> OverlayPalette {
+    match theme {
+        OverlayTheme::Dark => OverlayPalette {
+            background: (20, 24, 28),
+            title: (238, 243, 248),
+            countdown: (112, 198, 255),
+            hint: (150, 162, 174),
+        },
+        OverlayTheme::Navy => OverlayPalette {
+            background: (10, 22, 48),
+            title: (236, 242, 252),
+            countdown: (140, 196, 255),
+            hint: (168, 186, 214),
+        },
+        OverlayTheme::Forest => OverlayPalette {
+            background: (14, 32, 22),
+            title: (236, 246, 236),
+            countdown: (150, 220, 160),
+            hint: (168, 196, 172),
+        },
+        OverlayTheme::Warm => OverlayPalette {
+            background: (42, 24, 16),
+            title: (255, 244, 230),
+            countdown: (255, 196, 120),
+            hint: (214, 186, 160),
+        },
+        OverlayTheme::Purple => OverlayPalette {
+            background: (28, 16, 42),
+            title: (246, 236, 252),
+            countdown: (210, 170, 255),
+            hint: (196, 176, 214),
+        },
+    }
+}
+
+/// 等比铺满、居中裁切时，源图上对应目标矩形的区域。
+/// 任一尺寸不是正数时返回 `None`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayCover {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn overlay_cover_source(
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Option<OverlayCover> {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return None;
+    }
+    let src_w = i64::from(src_w);
+    let src_h = i64::from(src_h);
+    let dst_w = i64::from(dst_w);
+    let dst_h = i64::from(dst_h);
+    // 源图比目标更宽时裁左右，更高时裁上下；比例相同则整图铺满。
+    let (x, y, width, height) = if src_w * dst_h > src_h * dst_w {
+        let crop_w = (src_h * dst_w / dst_h).clamp(1, src_w);
+        ((src_w - crop_w) / 2, 0, crop_w, src_h)
+    } else {
+        let crop_h = (src_w * dst_h / dst_w).clamp(1, src_h);
+        (0, (src_h - crop_h) / 2, src_w, crop_h)
+    };
+    Some(OverlayCover {
+        // 裁切尺寸和偏移均在原图范围内，可以转回 i32。
+        x: x as i32,
+        y: y as i32,
+        width: width as i32,
+        height: height as i32,
+    })
 }
 
 /// 把气泡左上角夹到工作区内；工作区比气泡还小时优先保留左上角。
@@ -1013,5 +1103,116 @@ mod tests {
                 palette.background
             );
         }
+    }
+
+    fn contrast(left: (u8, u8, u8), right: (u8, u8, u8)) -> f64 {
+        fn linear(channel: u8) -> f64 {
+            let value = f64::from(channel) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance((red, green, blue): (u8, u8, u8)) -> f64 {
+            0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+        let left = luminance(left);
+        let right = luminance(right);
+        let (lighter, darker) = if left > right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn overlay_palettes_meet_contrast_and_dark_matches_original() {
+        use crate::config::OVERLAY_THEME_PRESETS;
+
+        let dark = overlay_palette(OverlayTheme::Dark);
+        assert_eq!(dark.background, (20, 24, 28));
+        assert_eq!(dark.title, (238, 243, 248));
+        assert_eq!(dark.countdown, (112, 198, 255));
+        assert_eq!(dark.hint, (150, 162, 174));
+
+        let mut backgrounds = Vec::new();
+        for theme in OVERLAY_THEME_PRESETS {
+            let palette = overlay_palette(theme);
+            backgrounds.push(palette.background);
+            // 纯白像素是两层遮罩之后最亮的背景，向上取整覆盖混合舍入误差。
+            let over_white = |channel: u8| {
+                let shaded = 255 - u32::from(OVERLAY_IMAGE_ALPHA)
+                    + (u32::from(channel) * u32::from(OVERLAY_IMAGE_ALPHA)).div_ceil(255);
+                (shaded * (255 - u32::from(OVERLAY_TEXT_ALPHA))).div_ceil(255) as u8
+            };
+            let (red, green, blue) = palette.background;
+            let white_image_backdrop = (over_white(red), over_white(green), over_white(blue));
+            for (name, color) in [
+                ("title", palette.title),
+                ("countdown", palette.countdown),
+                ("hint", palette.hint),
+            ] {
+                for background in [palette.background, white_image_backdrop] {
+                    let ratio = contrast(color, background);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?} {name} {color:?} on {background:?} contrast {ratio:.2}"
+                    );
+                }
+            }
+        }
+        backgrounds.sort();
+        backgrounds.dedup();
+        assert_eq!(backgrounds.len(), OVERLAY_THEME_PRESETS.len());
+    }
+
+    #[test]
+    fn overlay_cover_source_center_crops_the_overflowing_axis() {
+        assert_eq!(overlay_cover_source(0, 10, 10, 10), None);
+        assert_eq!(overlay_cover_source(10, 10, 0, 10), None);
+
+        assert_eq!(
+            overlay_cover_source(1920, 1080, 1920, 1080),
+            Some(OverlayCover {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        // 更宽的图裁掉左右。
+        assert_eq!(
+            overlay_cover_source(200, 100, 100, 100),
+            Some(OverlayCover {
+                x: 50,
+                y: 0,
+                width: 100,
+                height: 100,
+            })
+        );
+        // 更高的图裁掉上下。
+        assert_eq!(
+            overlay_cover_source(100, 200, 100, 100),
+            Some(OverlayCover {
+                x: 0,
+                y: 50,
+                width: 100,
+                height: 100,
+            })
+        );
+        // 1920×1080 铺到 1024×768：裁切后的源区域保持目标宽高比。
+        let cover = overlay_cover_source(1920, 1080, 1024, 768).unwrap();
+        assert_eq!(
+            cover,
+            OverlayCover {
+                x: 240,
+                y: 0,
+                width: 1440,
+                height: 1080,
+            }
+        );
+        assert_eq!(cover.width * 768, cover.height * 1024);
     }
 }

@@ -27,6 +27,14 @@ pub const BUBBLE_THEME_PRESETS: [BubbleTheme; 5] = [
     BubbleTheme::Dark,
     BubbleTheme::Pink,
 ];
+/// 托盘菜单的锁屏背景预设，顺序与菜单项一致。
+pub const OVERLAY_THEME_PRESETS: [OverlayTheme; 5] = [
+    OverlayTheme::Dark,
+    OverlayTheme::Navy,
+    OverlayTheme::Forest,
+    OverlayTheme::Warm,
+    OverlayTheme::Purple,
+];
 
 /// 倒计时气泡的保存位置；`Auto` 使用工作区右上角。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -95,6 +103,36 @@ impl BubbleTheme {
     }
 }
 
+/// 锁屏遮罩配色；INI 中写作 `dark` / `navy` / `forest` / `warm` / `purple`。
+/// `dark` 是默认值，颜色与原先写死的深色遮罩一致。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverlayTheme {
+    #[default]
+    Dark,
+    Navy,
+    Forest,
+    Warm,
+    Purple,
+}
+
+impl OverlayTheme {
+    pub fn parse(value: &str) -> Option<Self> {
+        OVERLAY_THEME_PRESETS
+            .into_iter()
+            .find(|theme| value.eq_ignore_ascii_case(theme.as_str()))
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Navy => "navy",
+            Self::Forest => "forest",
+            Self::Warm => "warm",
+            Self::Purple => "purple",
+        }
+    }
+}
+
 /// 只包含本次用户修改的字段，避免把命令行覆盖值写回磁盘。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigPatch {
@@ -108,6 +146,9 @@ pub struct ConfigPatch {
     pub bubble_scale: Option<u32>,
     pub bubble_theme: Option<BubbleTheme>,
     pub language: Option<LanguagePref>,
+    pub overlay_theme: Option<OverlayTheme>,
+    /// `None` 不修改；`Some(None)` 清除图片；`Some(Some(path))` 设置路径。
+    pub overlay_image: Option<Option<String>>,
 }
 
 impl ConfigPatch {
@@ -123,6 +164,8 @@ impl ConfigPatch {
             "bubble_scale" => self.bubble_scale.is_some(),
             "bubble_theme" => self.bubble_theme.is_some(),
             "language" => self.language.is_some(),
+            "overlay_theme" => self.overlay_theme.is_some(),
+            "overlay_image" => self.overlay_image.is_some(),
             _ => false,
         }
     }
@@ -141,7 +184,7 @@ pub fn merge_into_ini(original: &str, patch: &ConfigPatch) -> Result<String, Str
 }
 
 /// 写回 INI 时使用的已知键及其注释，顺序与配置文件一致。
-const INI_KEYS: [&str; 10] = [
+const INI_KEYS: [&str; 12] = [
     "work_minutes",
     "break_minutes",
     "warn_seconds",
@@ -152,9 +195,11 @@ const INI_KEYS: [&str; 10] = [
     "bubble_scale",
     "bubble_theme",
     "language",
+    "overlay_theme",
+    "overlay_image",
 ];
 
-const INI_COMMENTS: [&str; 10] = [
+const INI_COMMENTS: [&str; 12] = [
     "# 工作时长（分钟），1-600",
     "# 休息时长（分钟），1-120",
     "# 锁定前提醒秒数，0-600；0 表示不提醒",
@@ -165,6 +210,8 @@ const INI_COMMENTS: [&str; 10] = [
     "# 气泡大小百分比，50-300；100 为标准大小",
     "# 气泡皮肤：green/blue/orange/dark/pink",
     "# 界面语言：auto/zh/en",
+    "# 锁屏背景：dark/navy/forest/warm/purple",
+    "# 锁屏图片：双引号路径或 none；含 # 或 ; 时必须加引号，写回时总会加引号",
 ];
 
 /// 配置校验错误；`Display` 固定输出中文，界面按当前语言调用 [`ConfigError::message`]。
@@ -212,6 +259,9 @@ pub struct Config {
     pub bubble_scale: u32,
     pub bubble_theme: BubbleTheme,
     pub language: LanguagePref,
+    pub overlay_theme: OverlayTheme,
+    /// 锁屏背景图片的绝对或相对路径。`None` 表示不用图片。
+    pub overlay_image: Option<String>,
 }
 
 impl Default for Config {
@@ -227,6 +277,8 @@ impl Default for Config {
             bubble_scale: 100,
             bubble_theme: BubbleTheme::Green,
             language: LanguagePref::Auto,
+            overlay_theme: OverlayTheme::Dark,
+            overlay_image: None,
         }
     }
 }
@@ -251,6 +303,10 @@ impl Config {
         }
         cfg.bubble_theme = patch.bubble_theme.unwrap_or(self.bubble_theme);
         cfg.language = patch.language.unwrap_or(self.language);
+        cfg.overlay_theme = patch.overlay_theme.unwrap_or(self.overlay_theme);
+        if let Some(image) = patch.overlay_image.clone() {
+            cfg.overlay_image = normalize_overlay_image(image);
+        }
         Ok(cfg)
     }
 
@@ -266,12 +322,8 @@ impl Config {
                 continue;
             };
             let key = key.trim().to_ascii_lowercase();
-            let value = value.trim();
-            // 允许行尾注释。
-            let value = match value.find(['#', ';']) {
-                Some(pos) => value[..pos].trim(),
-                None => value,
-            };
+            // 行尾注释按引号规则剥离，避免图片路径里的 # 或 ; 被截断。
+            let (value, _) = split_ini_value(&key, value);
             cfg.apply_value(&key, value);
         }
         cfg.normalize();
@@ -363,6 +415,15 @@ impl Config {
                     self.language = v;
                 }
             }
+            "overlay_theme" => {
+                if let Some(v) = OverlayTheme::parse(value) {
+                    self.overlay_theme = v;
+                }
+            }
+            "overlay_image" => {
+                // 引号已由 split_ini_value 去掉。空值或 none 表示不用图片。
+                self.overlay_image = normalize_overlay_image(Some(value.to_owned()));
+            }
             _ => {}
         }
     }
@@ -450,9 +511,8 @@ impl Config {
                 continue;
             }
             // 行尾注释原样保留，值与注释之间统一用一个空格分隔。
-            let comment = value
-                .find(['#', ';'])
-                .map(|pos| value[pos..].trim_end().to_owned());
+            // 引号内的 # 或 ; 属于路径，不能当成注释起点。
+            let comment = split_ini_value(&key, value).1;
             let rendered = format!("{} = {}", INI_KEYS[index], self.value_of(INI_KEYS[index]));
             *line = match comment {
                 Some(comment) => format!("{} {}", rendered, comment),
@@ -465,8 +525,10 @@ impl Config {
             if present[index] {
                 continue;
             }
-            // language 只有用户明确修改时才补写，避免保存其他设置时打扰手改的配置。
-            if *key == "language" && patch.is_some_and(|patch| patch.language.is_none()) {
+            // 这些键只有用户明确修改时才补写，避免保存其他设置时打扰手改的配置。
+            if matches!(*key, "language" | "overlay_theme" | "overlay_image")
+                && patch.is_some_and(|patch| !patch.changes(key))
+            {
                 continue;
             }
             appended = true;
@@ -501,6 +563,13 @@ impl Config {
             "bubble_scale" => self.bubble_scale.to_string(),
             "bubble_theme" => self.bubble_theme.as_str().to_owned(),
             "language" => self.language.as_str().to_owned(),
+            "overlay_theme" => self.overlay_theme.as_str().to_owned(),
+            // 图片路径总是加双引号写出。Windows 路径不含双引号，
+            // 这样路径里的 # 或 ; 不会在下次读取时被当成行尾注释。
+            "overlay_image" => match &self.overlay_image {
+                Some(path) => format!("\"{path}\""),
+                None => "\"none\"".to_owned(),
+            },
             _ => String::new(),
         }
     }
@@ -511,6 +580,35 @@ impl Config {
         if self.warn_seconds >= work_seconds {
             self.warn_seconds = work_seconds.saturating_sub(1);
         }
+    }
+}
+
+/// 分离 `=` 右侧的值和行尾注释。
+///
+/// 图片值以 `"` 开头时，取到下一个 `"` 为止（Windows 路径不含双引号），引号后才查找注释。
+/// 没有引号时，仍从第一个 `#` 或 `;` 处截断。引号没有闭合时，余下整段都算值，不再截断。
+fn split_ini_value<'a>(key: &str, raw: &'a str) -> (&'a str, Option<&'a str>) {
+    let raw = raw.trim();
+    if let ("overlay_image", Some(rest)) = (key, raw.strip_prefix('"')) {
+        if let Some(end) = rest.find('"') {
+            let value = &rest[..end];
+            let after = rest[end + 1..].trim_start();
+            let comment = after.find(['#', ';']).map(|pos| after[pos..].trim_end());
+            return (value, comment);
+        }
+        return (rest.trim_end(), None);
+    }
+    match raw.find(['#', ';']) {
+        Some(pos) => (raw[..pos].trim(), Some(raw[pos..].trim_end())),
+        None => (raw, None),
+    }
+}
+
+/// 空字符串和 `none`（不区分大小写）都表示不使用锁屏图片。
+fn normalize_overlay_image(value: Option<String>) -> Option<String> {
+    match value {
+        Some(path) if !path.is_empty() && !path.eq_ignore_ascii_case("none") => Some(path),
+        _ => None,
     }
 }
 
@@ -558,11 +656,25 @@ mod tests {
         for theme in BUBBLE_THEME_PRESETS {
             assert_eq!(BubbleTheme::parse(theme.as_str()), Some(theme));
         }
+        assert_eq!(
+            OVERLAY_THEME_PRESETS,
+            [
+                OverlayTheme::Dark,
+                OverlayTheme::Navy,
+                OverlayTheme::Forest,
+                OverlayTheme::Warm,
+                OverlayTheme::Purple,
+            ]
+        );
+        for theme in OVERLAY_THEME_PRESETS {
+            assert_eq!(OverlayTheme::parse(theme.as_str()), Some(theme));
+        }
         assert!(WORK_PRESETS.contains(&cfg.work_minutes));
         assert!(BREAK_PRESETS.contains(&cfg.break_minutes));
         assert!(WARN_PRESETS.contains(&cfg.warn_seconds));
         assert!(BUBBLE_SCALE_PRESETS.contains(&cfg.bubble_scale));
         assert!(BUBBLE_THEME_PRESETS.contains(&cfg.bubble_theme));
+        assert!(OVERLAY_THEME_PRESETS.contains(&cfg.overlay_theme));
     }
 
     #[test]
@@ -673,6 +785,8 @@ mod tests {
         assert_eq!(cfg.bubble_scale, 100);
         assert_eq!(cfg.bubble_theme, BubbleTheme::Green);
         assert_eq!(cfg.language, LanguagePref::Auto);
+        assert_eq!(cfg.overlay_theme, OverlayTheme::Dark);
+        assert_eq!(cfg.overlay_image, None);
     }
 
     #[test]
@@ -715,7 +829,11 @@ mod tests {
              bubble_scale = abc\n\
              bubble_scale = 999\n\
              bubble_theme = lime\n\
-             bubble_theme = 1\n",
+             bubble_theme = 1\n\
+             overlay_theme = blue\n\
+             overlay_theme = 1\n\
+             overlay_image = none\n\
+             overlay_image = \"\"\n",
         );
         assert_eq!(cfg, Config::default());
     }
@@ -1071,11 +1189,15 @@ mod tests {
             bubble_scale: 150,
             bubble_theme: BubbleTheme::Orange,
             language: LanguagePref::Auto,
+            overlay_theme: OverlayTheme::Purple,
+            overlay_image: Some(r"D:\背景\a#b;c d.png".to_owned()),
         };
         let text = cfg.to_ini_text("work_minutes = 10\nunknown = value # 注释\n");
         assert!(text.contains("bubble_position = -500,20"));
         assert!(text.contains("bubble_scale = 150"));
         assert!(text.contains("bubble_theme = orange"));
+        assert!(text.contains("overlay_theme = purple"));
+        assert!(text.contains(r#"overlay_image = "D:\背景\a#b;c d.png""#));
         assert_eq!(Config::parse_ini(&text), cfg);
     }
 
@@ -1262,5 +1384,185 @@ mod tests {
             error.message(Lang::En),
             "Bubble size must be between 50% and 300%"
         );
+    }
+
+    #[test]
+    fn overlay_theme_parses_case_insensitively_and_ignores_invalid() {
+        assert_eq!(Config::default().overlay_theme, OverlayTheme::Dark);
+        for (value, expected) in [
+            ("dark", OverlayTheme::Dark),
+            ("DARK", OverlayTheme::Dark),
+            ("navy", OverlayTheme::Navy),
+            ("Navy", OverlayTheme::Navy),
+            ("forest", OverlayTheme::Forest),
+            ("FOREST", OverlayTheme::Forest),
+            ("warm", OverlayTheme::Warm),
+            (" Warm ", OverlayTheme::Warm),
+            ("purple", OverlayTheme::Purple),
+            ("PURPLE", OverlayTheme::Purple),
+        ] {
+            let cfg = Config::parse_ini(&format!("overlay_theme = {value}\n"));
+            assert_eq!(cfg.overlay_theme, expected, "value={value}");
+        }
+        for value in ["", "red", "blue", "green", "1", "true", "dark,navy"] {
+            let cfg = Config::parse_ini(&format!("overlay_theme = {value}\n"));
+            assert_eq!(cfg.overlay_theme, OverlayTheme::Dark, "value={value}");
+        }
+    }
+
+    #[test]
+    fn patching_overlay_theme_saves_only_that_key() {
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\nlanguage = en\noverlay_theme = dark\n";
+        let runtime = Config::parse_ini(original);
+        let patch = ConfigPatch {
+            overlay_theme: Some(OverlayTheme::Navy),
+            ..ConfigPatch::default()
+        };
+        let applied = runtime.apply_patch(&patch).unwrap();
+        assert_eq!(applied.overlay_theme, OverlayTheme::Navy);
+        assert_eq!(applied.work_minutes, 37);
+        assert_eq!(applied.language, LanguagePref::En);
+
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert_eq!(
+            saved,
+            original.replace("overlay_theme = dark", "overlay_theme = navy")
+        );
+        assert_eq!(Config::parse_ini(&saved), applied);
+    }
+
+    #[test]
+    fn saving_other_settings_does_not_append_overlay_keys() {
+        let original = "work_minutes = 37\n";
+        let patch = ConfigPatch {
+            work_minutes: Some(30),
+            ..ConfigPatch::default()
+        };
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert!(saved.contains("work_minutes = 30\n"));
+        assert!(!saved.contains("overlay_theme"));
+        assert!(!saved.contains("overlay_image"));
+        assert!(!saved.to_ascii_lowercase().contains("language"));
+        assert_eq!(Config::parse_ini(&saved).overlay_theme, OverlayTheme::Dark);
+        assert_eq!(Config::parse_ini(&saved).overlay_image, None);
+
+        let original =
+            "work_minutes = 37\noverlay_theme = forest\noverlay_image = \"C:\\keep.png\"\n";
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert!(saved.contains("work_minutes = 30\n"));
+        assert!(saved.contains("overlay_theme = forest\n"));
+        assert!(saved.contains("overlay_image = \"C:\\keep.png\"\n"));
+        let cfg = Config::parse_ini(&saved);
+        assert_eq!(cfg.overlay_theme, OverlayTheme::Forest);
+        assert_eq!(cfg.overlay_image.as_deref(), Some(r"C:\keep.png"));
+    }
+
+    #[test]
+    fn saving_overlay_theme_appends_only_that_key_to_old_ini() {
+        let original = "work_minutes = 37\n";
+        let patch = ConfigPatch {
+            overlay_theme: Some(OverlayTheme::Warm),
+            ..ConfigPatch::default()
+        };
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert!(saved.starts_with("work_minutes = 37\n"));
+        assert!(saved.contains("# 锁屏背景：dark/navy/forest/warm/purple\n"));
+        assert!(saved.ends_with("overlay_theme = warm\n"));
+        assert!(!saved.contains("overlay_image"));
+        assert!(!saved.contains("language"));
+        let cfg = Config::parse_ini(&saved);
+        assert_eq!(cfg.overlay_theme, OverlayTheme::Warm);
+        assert_eq!(cfg.work_minutes, 37);
+    }
+
+    #[test]
+    fn overlay_image_round_trips_spaces_cjk_hash_and_semicolon() {
+        let path = r"C:\Users\示例\My Photos\背景#晚;间.png";
+        let original = "work_minutes = 37\n";
+        let patch = ConfigPatch {
+            overlay_image: Some(Some(path.to_owned())),
+            ..ConfigPatch::default()
+        };
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert!(saved.starts_with("work_minutes = 37\n"));
+        assert!(saved.contains(&format!("overlay_image = \"{path}\"\n")));
+        assert!(!saved.contains("overlay_theme"));
+        assert_eq!(
+            Config::parse_ini(&saved).overlay_image.as_deref(),
+            Some(path)
+        );
+        assert_eq!(Config::parse_ini(&saved).work_minutes, 37);
+
+        let unquoted = r"overlay_image = C:\a#b;c.png";
+        assert_eq!(
+            Config::parse_ini(unquoted).overlay_image.as_deref(),
+            Some(r"C:\a")
+        );
+    }
+
+    #[test]
+    fn quoted_overlay_image_keeps_trailing_comment() {
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\noverlay_image = \"C:\\old #a.png\" ; 保留\n";
+        assert_eq!(
+            Config::parse_ini(original).overlay_image.as_deref(),
+            Some(r"C:\old #a.png")
+        );
+        let path = r"D:\新 图#片;1.png";
+        let patch = ConfigPatch {
+            overlay_image: Some(Some(path.to_owned())),
+            ..ConfigPatch::default()
+        };
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert_eq!(
+            saved,
+            original.replace(
+                "overlay_image = \"C:\\old #a.png\" ; 保留",
+                &format!("overlay_image = \"{path}\" ; 保留")
+            )
+        );
+        assert_eq!(
+            Config::parse_ini(&saved).overlay_image.as_deref(),
+            Some(path)
+        );
+        assert_eq!(Config::parse_ini(&saved).work_minutes, 37);
+        let other_keys = "work_minutes = \"37\" # 原有键不支持引号\n";
+        assert_eq!(
+            Config::parse_ini(other_keys).work_minutes,
+            Config::default().work_minutes
+        );
+
+        let unclosed = "overlay_image = \"C:\\a#b.png\n";
+        assert_eq!(
+            Config::parse_ini(unclosed).overlay_image.as_deref(),
+            Some(r"C:\a#b.png")
+        );
+    }
+
+    #[test]
+    fn empty_or_none_overlay_image_clears_and_is_quoted_on_write() {
+        for value in ["", "none", "NONE", "None", "\"none\"", "\"\""] {
+            let cfg = Config::parse_ini(&format!("overlay_image = {value}\n"));
+            assert_eq!(cfg.overlay_image, None, "value={value}");
+        }
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\noverlay_image = \"C:\\a.png\" ; 旧图\n";
+        let runtime = Config::parse_ini(original);
+        assert_eq!(runtime.overlay_image.as_deref(), Some(r"C:\a.png"));
+        let patch = ConfigPatch {
+            overlay_image: Some(None),
+            ..ConfigPatch::default()
+        };
+        let applied = runtime.apply_patch(&patch).unwrap();
+        assert_eq!(applied.overlay_image, None);
+        assert_eq!(applied.work_minutes, 37);
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert_eq!(
+            saved,
+            original.replace(
+                "overlay_image = \"C:\\a.png\" ; 旧图",
+                "overlay_image = \"none\" ; 旧图"
+            )
+        );
+        assert_eq!(Config::parse_ini(&saved).overlay_image, None);
+        assert_eq!(Config::parse_ini(&saved).work_minutes, 37);
     }
 }

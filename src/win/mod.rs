@@ -8,8 +8,9 @@ pub mod popup;
 pub mod settings;
 pub mod tray;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{
@@ -21,11 +22,16 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ENABLEHOOK, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
-    merge_into_ini, BubblePosition, BubbleTheme, Config, ConfigPatch, BUBBLE_SCALE_RANGE,
+    merge_into_ini, BubblePosition, BubbleTheme, Config, ConfigPatch, OverlayTheme,
+    BUBBLE_SCALE_RANGE,
 };
 use crate::i18n::{self, Lang, Msg};
 use crate::schedule::{Event, Phase, Schedule};
@@ -47,6 +53,7 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
+    static OVERLAY_PICKER: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// UTF-16 字符串辅助函数，返回值以 0 结尾。
@@ -214,6 +221,22 @@ unsafe fn set_dpi_awareness() {
     let _ = SetProcessDPIAware();
 }
 
+/// 相对路径按 `liftly.exe` 所在目录解析，和 INI 放在同一处。绝对路径原样使用。
+fn overlay_image_path(cfg: &Config) -> Option<String> {
+    let path = cfg.overlay_image.as_deref()?;
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        return Some(path.to_owned());
+    }
+    let Ok(ini) = ini_path() else {
+        return Some(path.to_owned());
+    };
+    let Some(dir) = ini.parent() else {
+        return Some(path.to_owned());
+    };
+    Some(dir.join(candidate).to_string_lossy().into_owned())
+}
+
 fn ini_path() -> std::io::Result<std::path::PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe
@@ -361,6 +384,9 @@ impl App {
         // 只改语言时无需重启工作周期，也不应关闭正在显示的提醒弹窗。
         let mut timing_patch = patch.clone();
         timing_patch.language = None;
+        // 锁屏背景只影响下一次休息，不重置当前计时。
+        timing_patch.overlay_theme = None;
+        timing_patch.overlay_image = None;
         if timing_patch != ConfigPatch::default() {
             self.schedule.apply_config(&self.cfg, now);
             self.popup.hide();
@@ -435,6 +461,30 @@ impl App {
         self.sync_bubble(now);
         self.save_patch(&ConfigPatch {
             bubble_theme: Some(theme),
+            ..ConfigPatch::default()
+        });
+    }
+
+    /// 锁屏配色写入配置，不重置计时，下次休息才生效。
+    fn set_overlay_theme(&mut self, theme: OverlayTheme) {
+        if self.cfg.overlay_theme == theme {
+            return;
+        }
+        self.cfg.overlay_theme = theme;
+        self.save_patch(&ConfigPatch {
+            overlay_theme: Some(theme),
+            ..ConfigPatch::default()
+        });
+    }
+
+    /// 设置或清除锁屏图片。`None` 表示清除。不重置计时，下次休息才生效。
+    fn set_overlay_image(&mut self, image: Option<String>) {
+        if self.cfg.overlay_image == image {
+            return;
+        }
+        self.cfg.overlay_image = image.clone();
+        self.save_patch(&ConfigPatch {
+            overlay_image: Some(image),
             ..ConfigPatch::default()
         });
     }
@@ -602,10 +652,23 @@ impl App {
 
     fn enter_break(&mut self, now: u64) {
         self.popup.hide();
-        let deadline = self.schedule.deadline_ms();
-        self.overlay.start(deadline, self.cfg.emergency_unlock);
+        close_overlay_picker();
+        let image = overlay_image_path(&self.cfg);
+        let failed = self.overlay.start(
+            self.schedule.deadline_ms(),
+            self.cfg.emergency_unlock,
+            self.cfg.overlay_theme,
+            image.as_deref(),
+        );
         if self.hooks.is_none() {
             self.hooks = Some(hooks::install(self.hwnd, self.cfg.emergency_unlock));
+        }
+        if failed {
+            let lang = i18n::current();
+            self.tray.balloon(
+                i18n::tr(lang, Msg::AppName),
+                i18n::tr(lang, Msg::OverlayImageFailed),
+            );
         }
         self.update_tip(now);
         self.sync_bubble(now);
@@ -666,8 +729,7 @@ impl App {
 
     fn on_display_change(&mut self) {
         if self.schedule.phase() == Phase::Breaking {
-            let deadline = self.schedule.deadline_ms();
-            self.overlay.rebuild(deadline, self.cfg.emergency_unlock);
+            self.overlay.rebuild();
         }
         self.sync_bubble(now_ms());
         // 显示器拔插或缩放变化后，尺寸和位置可能越界；同步时不会移动已有窗口。
@@ -683,6 +745,7 @@ impl App {
 
     fn cleanup(&mut self) {
         settings::close_without_save();
+        close_overlay_picker();
         unsafe {
             KillTimer(self.hwnd, TIMER_ID);
             KillTimer(self.hwnd, STARTUP_TIMER_ID);
@@ -858,7 +921,10 @@ unsafe extern "system" fn main_wnd_proc(
 /// 弹出托盘菜单。菜单期间不暂停定时器：TrackPopupMenu 的模态循环会分发 WM_TIMER，
 /// 若计时到点会在关闭菜单后进入休息。
 unsafe fn show_tray_menu(hwnd: HWND) {
-    if settings::bring_to_front() || MENU_OPEN.load(Ordering::SeqCst) {
+    if !OVERLAY_PICKER.with(Cell::get).is_null()
+        || settings::bring_to_front()
+        || MENU_OPEN.load(Ordering::SeqCst)
+    {
         return;
     }
     let state = APP.with(|cell| {
@@ -879,6 +945,19 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         open_settings(hwnd);
         return;
     }
+    if action == Some(tray::MenuAction::ChooseOverlayImage) {
+        // 取消对话框则不改配置。
+        if let Some(path) = pick_overlay_image(hwnd) {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if app.schedule.phase() != Phase::Breaking {
+                        app.set_overlay_image(Some(path));
+                    }
+                }
+            });
+        }
+        return;
+    }
     let destroy = APP.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return false;
@@ -896,6 +975,8 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             }
             Some(tray::MenuAction::SetBubbleScale(value)) => app.set_bubble_scale(value),
             Some(tray::MenuAction::SetBubbleTheme(value)) => app.set_bubble_theme(value),
+            Some(tray::MenuAction::SetOverlayTheme(value)) => app.set_overlay_theme(value),
+            Some(tray::MenuAction::ClearOverlayImage) => app.set_overlay_image(None),
             Some(tray::MenuAction::SetWork(value)) => app.apply_patch(ConfigPatch {
                 work_minutes: Some(value),
                 ..ConfigPatch::default()
@@ -925,6 +1006,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
 /// 系统对话框自带模态消息循环；调用前后均只短暂借用 APP。
 unsafe fn open_settings(hwnd: HWND) {
+    if !OVERLAY_PICKER.with(Cell::get).is_null() {
+        return;
+    }
     if settings::bring_to_front() || MENU_OPEN.load(Ordering::SeqCst) {
         return;
     }
@@ -947,4 +1031,68 @@ unsafe fn open_settings(hwnd: HWND) {
             }
         }
     });
+}
+
+/// 选择 jpg、jpeg、png 或 bmp。取消或失败时返回 `None`。
+unsafe fn pick_overlay_image(owner: HWND) -> Option<String> {
+    let lang = i18n::current();
+    let filter = image_file_filter(lang);
+    let title = wide(i18n::tr(lang, Msg::TrayChooseOverlayImage));
+    let mut file = vec![0_u16; 32_768];
+    let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+    dialog.lStructSize = u32::try_from(size_of::<OPENFILENAMEW>()).unwrap_or(u32::MAX);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = file.as_mut_ptr();
+    dialog.nMaxFile = u32::try_from(file.len()).unwrap_or(u32::MAX);
+    dialog.lpstrTitle = title.as_ptr();
+    dialog.Flags = OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_HIDEREADONLY
+        | OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_ENABLEHOOK;
+    dialog.nFilterIndex = 1;
+    dialog.lpfnHook = Some(overlay_picker_hook);
+    let selected = GetOpenFileNameW(&mut dialog);
+    OVERLAY_PICKER.with(|picker| picker.set(std::ptr::null_mut()));
+    if selected == 0 {
+        return None;
+    }
+    let end = file
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(file.len());
+    let path = String::from_utf16_lossy(&file[..end]);
+    (!path.is_empty()).then_some(path)
+}
+
+unsafe extern "system" fn overlay_picker_hook(
+    child: HWND,
+    message: u32,
+    _wparam: WPARAM,
+    _lparam: LPARAM,
+) -> usize {
+    if message == WM_INITDIALOG {
+        // Explorer 样式的钩子接收子窗口句柄，取消命令要发给父对话框。
+        OVERLAY_PICKER.with(|picker| picker.set(GetParent(child)));
+    }
+    0
+}
+
+fn close_overlay_picker() {
+    let dialog = OVERLAY_PICKER.with(Cell::get);
+    if !dialog.is_null() {
+        unsafe { PostMessageW(dialog, WM_COMMAND, IDCANCEL as WPARAM, 0) };
+    }
+}
+
+fn image_file_filter(lang: Lang) -> Vec<u16> {
+    let mut filter = Vec::new();
+    filter.extend(i18n::tr(lang, Msg::OverlayImageFilter).encode_utf16());
+    filter.push(0);
+    filter.extend("*.jpg;*.jpeg;*.png;*.bmp".encode_utf16());
+    filter.push(0);
+    filter.push(0);
+    filter
 }

@@ -91,6 +91,11 @@ pub enum Msg {
     TrayCustom,
     TrayBubbleSize,
     TrayBubbleTheme,
+    TrayOverlayBackground,
+    TrayChooseOverlayImage,
+    TrayClearOverlayImage,
+    OverlayImageFailed,
+    OverlayImageFilter,
     TipPaused,
     TipBreaking,
     StartupTitle,
@@ -160,6 +165,18 @@ pub const fn tr(lang: Lang, msg: Msg) -> &'static str {
         (Lang::En, Msg::TrayBubbleSize) => "Bubble size",
         (Lang::Zh, Msg::TrayBubbleTheme) => "气泡皮肤",
         (Lang::En, Msg::TrayBubbleTheme) => "Bubble style",
+        (Lang::Zh, Msg::TrayOverlayBackground) => "锁屏背景",
+        (Lang::En, Msg::TrayOverlayBackground) => "Lock screen background",
+        (Lang::Zh, Msg::TrayChooseOverlayImage) => "选择图片…",
+        (Lang::En, Msg::TrayChooseOverlayImage) => "Choose image…",
+        (Lang::Zh, Msg::TrayClearOverlayImage) => "清除图片",
+        (Lang::En, Msg::TrayClearOverlayImage) => "Clear image",
+        (Lang::Zh, Msg::OverlayImageFailed) => "锁屏背景图片无法加载，已改用纯色背景。",
+        (Lang::En, Msg::OverlayImageFailed) => {
+            "Could not load the lock screen image. Using a solid color."
+        }
+        (Lang::Zh, Msg::OverlayImageFilter) => "图片",
+        (Lang::En, Msg::OverlayImageFilter) => "Images",
         (Lang::Zh, Msg::TipPaused) => "站会儿：已暂停",
         (Lang::En, Msg::TipPaused) => "Liftly: paused",
         (Lang::Zh, Msg::TipBreaking) => "站会儿：休息中",
@@ -282,6 +299,14 @@ pub const fn bubble_scale_labels(lang: Lang) -> [&'static str; 5] {
             "Larger (150%)",
             "Extra large (200%)",
         ],
+    }
+}
+
+/// 锁屏背景五套配色名称，顺序与 `OVERLAY_THEME_PRESETS` 一致。
+pub const fn overlay_theme_labels(lang: Lang) -> [&'static str; 5] {
+    match lang {
+        Lang::Zh => ["深色", "海军蓝", "森林", "暖色", "紫色"],
+        Lang::En => ["Dark", "Navy", "Forest", "Warm", "Purple"],
     }
 }
 
@@ -590,6 +615,15 @@ mod tests {
         (Msg::TrayCustom, "自定义…", "Custom…"),
         (Msg::TrayBubbleSize, "气泡大小", "Bubble size"),
         (Msg::TrayBubbleTheme, "气泡皮肤", "Bubble style"),
+        (Msg::TrayOverlayBackground, "锁屏背景", "Lock screen background"),
+        (Msg::TrayChooseOverlayImage, "选择图片…", "Choose image…"),
+        (Msg::TrayClearOverlayImage, "清除图片", "Clear image"),
+        (
+            Msg::OverlayImageFailed,
+            "锁屏背景图片无法加载，已改用纯色背景。",
+            "Could not load the lock screen image. Using a solid color.",
+        ),
+        (Msg::OverlayImageFilter, "图片", "Images"),
         (Msg::TipPaused, "站会儿：已暂停", "Liftly: paused"),
         (Msg::TipBreaking, "站会儿：休息中", "Liftly: on break"),
         (Msg::StartupTitle, "站会儿已启动", "Liftly started"),
@@ -697,6 +731,20 @@ mod tests {
                 "Sakura pink"
             ]
         );
+        assert_eq!(
+            overlay_theme_labels(Lang::Zh),
+            ["深色", "海军蓝", "森林", "暖色", "紫色"]
+        );
+        assert_eq!(
+            overlay_theme_labels(Lang::En),
+            ["Dark", "Navy", "Forest", "Warm", "Purple"]
+        );
+        for label in overlay_theme_labels(Lang::Zh)
+            .into_iter()
+            .chain(overlay_theme_labels(Lang::En))
+        {
+            assert!(!label.is_empty(), "empty overlay theme label");
+        }
         assert_eq!(tray_tip_warning(Lang::Zh, 59), "站会儿：59 秒后休息");
         assert_eq!(tray_tip_warning(Lang::En, 59), "Liftly: break in 59 s");
         assert_eq!(tray_tip_work(Lang::Zh, 45), "站会儿：距离休息还有 45 分钟");
@@ -819,6 +867,7 @@ mod tests {
             bubble_scale_custom(Lang::En, 110),
             bubble_scale_labels(Lang::En).join(" "),
             bubble_theme_labels(Lang::En).join(" "),
+            overlay_theme_labels(Lang::En).join(" "),
             tray_tip_warning(Lang::En, 59),
             tray_tip_work(Lang::En, 45),
             warn_balloon(Lang::En, 10),

@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{wide, AppIcon, WM_TRAY_CALLBACK};
 use crate::config::{
-    BubbleTheme, Config, BREAK_PRESETS, BUBBLE_SCALE_PRESETS, BUBBLE_THEME_PRESETS, WARN_PRESETS,
-    WORK_PRESETS,
+    BubbleTheme, Config, OverlayTheme, BREAK_PRESETS, BUBBLE_SCALE_PRESETS, BUBBLE_THEME_PRESETS,
+    OVERLAY_THEME_PRESETS, WARN_PRESETS, WORK_PRESETS,
 };
 use crate::i18n::{self, Lang, Msg};
 
@@ -29,6 +29,9 @@ pub enum MenuAction {
     ToggleBubble,
     SetBubbleScale(u32),
     SetBubbleTheme(BubbleTheme),
+    SetOverlayTheme(OverlayTheme),
+    ChooseOverlayImage,
+    ClearOverlayImage,
     SetWork(u32),
     SetBreak(u32),
     SetWarn(u32),
@@ -44,6 +47,9 @@ const ID_EXIT: usize = 5;
 const ID_TOGGLE_BUBBLE: usize = 6;
 const ID_BUBBLE_SCALE_BASE: usize = 400;
 const ID_BUBBLE_THEME_BASE: usize = 500;
+const ID_OVERLAY_THEME_BASE: usize = 600;
+const ID_CHOOSE_OVERLAY_IMAGE: usize = 650;
+const ID_CLEAR_OVERLAY_IMAGE: usize = 651;
 
 pub struct Tray {
     nid: NOTIFYICONDATAW,
@@ -199,6 +205,10 @@ pub fn show_menu(hwnd: HWND, paused: bool, cfg: &Config) -> Option<MenuAction> {
             DestroyMenu(menu);
             return None;
         }
+        if !append_overlay_theme(menu, lang, cfg.overlay_theme, cfg.overlay_image.is_some()) {
+            DestroyMenu(menu);
+            return None;
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         // 子菜单挂到父菜单后由父菜单统一释放，失败时只销毁尚未挂接的句柄。
         for (label, presets, current, base, seconds) in [
@@ -294,6 +304,15 @@ pub fn show_menu(hwnd: HWND, paused: bool, cfg: &Config) -> Option<MenuAction> {
                     BUBBLE_THEME_PRESETS[id - ID_BUBBLE_THEME_BASE],
                 ))
             }
+            id if (ID_OVERLAY_THEME_BASE..ID_OVERLAY_THEME_BASE + OVERLAY_THEME_PRESETS.len())
+                .contains(&id) =>
+            {
+                Some(MenuAction::SetOverlayTheme(
+                    OVERLAY_THEME_PRESETS[id - ID_OVERLAY_THEME_BASE],
+                ))
+            }
+            ID_CHOOSE_OVERLAY_IMAGE => Some(MenuAction::ChooseOverlayImage),
+            ID_CLEAR_OVERLAY_IMAGE => Some(MenuAction::ClearOverlayImage),
             _ => None,
         }
     }
@@ -419,6 +438,59 @@ unsafe fn append_bubble_theme(parent: HMENU, lang: Lang, current: BubbleTheme) -
         menu as usize,
         wide(i18n::tr(lang, Msg::TrayBubbleTheme)).as_ptr(),
     ) == 0
+    {
+        DestroyMenu(menu);
+        return false;
+    }
+    true
+}
+
+/// 锁屏背景子菜单：五套配色，以及选择或清除图片。没有图片时“清除图片”置灰。
+unsafe fn append_overlay_theme(
+    parent: HMENU,
+    lang: Lang,
+    current: OverlayTheme,
+    has_image: bool,
+) -> bool {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return false;
+    }
+    let labels = i18n::overlay_theme_labels(lang);
+    const _: () = assert!(OVERLAY_THEME_PRESETS.len() == 5);
+    for (index, value) in OVERLAY_THEME_PRESETS.iter().enumerate() {
+        let flags = MF_STRING | if *value == current { MF_CHECKED } else { 0 };
+        if AppendMenuW(
+            menu,
+            flags,
+            ID_OVERLAY_THEME_BASE + index,
+            wide(labels[index]).as_ptr(),
+        ) == 0
+        {
+            DestroyMenu(menu);
+            return false;
+        }
+    }
+    let clear_flags = MF_STRING | if has_image { 0 } else { MF_GRAYED };
+    if AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0
+        || AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_CHOOSE_OVERLAY_IMAGE,
+            wide(i18n::tr(lang, Msg::TrayChooseOverlayImage)).as_ptr(),
+        ) == 0
+        || AppendMenuW(
+            menu,
+            clear_flags,
+            ID_CLEAR_OVERLAY_IMAGE,
+            wide(i18n::tr(lang, Msg::TrayClearOverlayImage)).as_ptr(),
+        ) == 0
+        || AppendMenuW(
+            parent,
+            MF_POPUP,
+            menu as usize,
+            wide(i18n::tr(lang, Msg::TrayOverlayBackground)).as_ptr(),
+        ) == 0
     {
         DestroyMenu(menu);
         return false;
