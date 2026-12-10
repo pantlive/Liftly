@@ -14,8 +14,9 @@ People who sit for long stretches often forget to stand up, and their lower back
 - Before lock, a reminder window pops up in the bottom-right corner and counts down every second (click to dismiss; if the popup cannot be created it falls back to a tray balloon).
 - By default a compact always-on-top countdown bubble sits in the top-right of the work area (about 134×32 at 96 DPI and 100% scale): light-green background, thin green border and small rounded corners by default. A single line updates every second with “距休息 MM:SS” (or “Break in MM:SS” in English), and the Liftly icon sits on the right. While paused it shows “已暂停 MM:SS” / “Paused MM:SS” and uses that skin's paused colors. It hides during breaks and while the workstation is locked, and it does not steal focus. Hover the bubble edge for a resize cursor and drag to change size (50%–300%); dragging the middle still moves it. On release it clamps to the nearest monitor work area and saves to the INI. You can hide it, resize it, or switch skins (fresh green / sky blue / warm orange / dark / sakura pink) from the tray menu; those choices persist.
 - During a break it enumerates every monitor, creates a topmost full-screen overlay on each, and shows the reminder and remaining break time in the center. English copy is “Time to stand up and move!”, “Time left MM:SS”, and “Unlocks automatically when time is up” (plus the emergency-unlock chord when that option is on).
+- In the tray menu, “Lock screen background” offers Dark, Navy, Forest, Warm, and Purple. “Choose image…” accepts JPG, JPEG, PNG, and BMP. “Clear image” restores the solid color. Each monitor displays its own center-cropped, dimmed image, with extra shading behind the text. Changes are saved to the INI and apply on the next break while the current timer keeps running. If the image is missing or unreadable, Liftly uses the selected solid color for that break, shows one tray balloon, and keeps the lock active.
 - Low-level keyboard and mouse hooks block input during the break; time-up unlocks automatically.
-- The tray context menu has presets for work, break, and warning durations, plus bubble size (small / standard / large / larger / extra large) and bubble skin (fresh green / sky blue / warm orange / dark / sakura pink). “自定义…” or “设置…” lets you type any legal duration and toggle the unlock options; double-clicking the tray icon also opens Settings.
+- The tray context menu has presets for work, break, and warning durations, plus bubble size (small / standard / large / larger / extra large), bubble skin (fresh green / sky blue / warm orange / dark / sakura pink), and lock-screen background (dark / navy / forest / warm / purple, with an optional custom image). “自定义…” or “设置…” lets you type any legal duration and toggle the unlock options; double-clicking the tray icon also opens Settings.
 - The entire UI is available in Chinese and English. Choose “English” under “Language” in Settings and save: the tray menu, tray tips and balloons, Settings window, reminder popup, error dialogs, desktop bubble, and lock-screen overlay all switch immediately without resetting the timer. “System default” follows the Windows display language.
 - Timing pauses while the workstation is locked; unlocking or waking from sleep starts a fresh full work period.
 - Emergency unlock: during a break, hold Ctrl, Alt, and Shift (either side) and press F12 to end the break early (on by default, can be turned off).
@@ -47,7 +48,7 @@ After you download or build it, put `liftly.exe` in any folder and double-click.
 
 `liftly.ini` must sit in the same folder as `liftly.exe`. Missing files use the defaults; unknown keys and illegal values are ignored.
 
-Changes from the tray take effect immediately and are saved to `liftly.ini`, keeping comments and other settings. Unchanged command-line overrides are not written back. Saving while working restarts the work timer; while paused it stays paused and resets the work duration; an in-progress break is left alone. Dragging the bubble only saves position; dragging an edge to resize only saves size and (when the top-left corner moved) position; neither resets the timer. “显示桌面倒计时”, “气泡大小”, and “气泡皮肤” on the tray menu only affect the bubble and also do not reset the timer. If saving fails, a tray balloon still appears and the change stays in effect for this run. The timer keeps running while the Settings window is open; when a break starts the window is closed and unsaved edits are discarded.
+Changes from the tray take effect immediately and are saved to `liftly.ini`, keeping comments and other settings. Unchanged command-line overrides are not written back. Saving while working restarts the work timer; while paused it stays paused and resets the work duration; an in-progress break is left alone. Dragging the bubble only saves position; dragging an edge to resize only saves size and (when the top-left corner moved) position; neither resets the timer. “显示桌面倒计时”, “气泡大小”, and “气泡皮肤” on the tray menu only affect the bubble and also do not reset the timer. Lock-screen colors and the optional image are only written to the config: they do not reset the timer and take effect on the next break. If saving fails, a tray balloon still appears and the change stays in effect for this run. The timer keeps running while the Settings window is open; when a break starts the window is closed and unsaved edits are discarded.
 
 ## Settings
 
@@ -63,6 +64,8 @@ Changes from the tray take effect immediately and are saved to `liftly.ini`, kee
 | `bubble_scale` | `100` | `50..=300` | Bubble size percent; `100` is the standard size. The tray menu can switch 80/100/125/150/200, or you can drag the bubble edge |
 | `bubble_theme` | `green` | `green`/`blue`/`orange`/`dark`/`pink` | Bubble skin; the tray menu can switch fresh green, sky blue, warm orange, dark, or sakura pink. Illegal values are ignored |
 | `language` | `auto` | `auto`/`zh`/`en` | UI language. `auto` follows the Windows display language (Chinese on a Chinese UI, English otherwise). The tray menu, Settings window, reminder popup, error dialogs, desktop bubble, and lock-screen overlay all follow this setting; change it under “Language” in Settings. Saving other settings does not append this key |
+| `overlay_theme` | `dark` | `dark`/`navy`/`forest`/`warm`/`purple` | Lock-screen colors. `dark` matches the original dark overlay. The tray menu can switch dark, navy, forest, warm, or purple. Illegal values are ignored. Saving other settings does not append this key |
+| `overlay_image` | `none` | A quoted path or `none` | Lock-screen image. An empty value or `none` means no image. Values are always written in double quotes, so spaces, `#`, and `;` in the path are kept; only text after the closing quote is a trailing comment. An unquoted value is still cut at the first `#` or `;`. A missing or unreadable image falls back to a solid color. Saving other settings does not append this key |
 
 `liftly.ini` uses a simple `key = value` format. Lines starting with `#` or `;` are comments. See `liftly.ini.example` in the same folder:
 
@@ -96,6 +99,14 @@ bubble_theme = green
 
 # UI language: auto (follow Windows) / zh / en; applies to every UI surface and can be changed in Settings
 language = auto
+
+# Lock-screen colors: dark (default) / navy / forest / warm / purple
+overlay_theme = dark
+
+# Lock-screen image. A quoted path, or none for no image.
+# A path that contains # or ; must stay inside the quotes; the program always writes quotes.
+# Only text after the closing quote is a trailing comment.
+overlay_image = "none"
 ```
 
 ## Command-line arguments
@@ -120,7 +131,7 @@ If you previously put a shortcut in the Startup folder, delete it so the app doe
 
 - The whole program is one hidden message window, one tray icon, one desktop countdown bubble, and on-demand reminder popups and overlay windows.
 - The main loop uses a single `SetTimer`: while the desktop bubble is shown during work it refreshes every second; with the bubble off, work wakes at most every 60 seconds to refresh the tray tip; the pre-lock warning refreshes the popup and tray tip every second; breaks refresh the countdown every second. There is no high-frequency polling. Startup uses a short extra timer to delay the launch balloon, and that timer is released as soon as the tray is ready or the app exits.
-- Overlay and countdown-bubble painting use GDI double-buffering. Fonts, brushes, regions, bitmaps, and memory DCs are released after each paint, so they do not leak as seconds pass.
+- Overlay and countdown-bubble painting use GDI double-buffering. Fonts, brushes, regions, and the per-frame bitmap and memory DC are released after each paint. A lock-screen image is loaded once with GDI+ when the break starts, converted to a bitmap, and released with `GdiplusShutdown` when the break ends, so it does not leak as seconds pass.
 - The release build uses `opt-level = "z"`, LTO, a single codegen unit, `panic = "abort"`, and strip, producing a small single-file binary.
 
 ## Icons
@@ -165,6 +176,7 @@ Full environment setup is in [docs/BUILD.md](docs/BUILD.md).
 - The bubble card receives mouse input: drag the middle to move, drag an edge to resize. Clicks on the card do not pass through to windows below; the transparent area outside the rounded corners still does. Position is stored as `bubble_position` in `liftly.ini`, size as `bubble_scale`, skin as `bubble_theme`. After a monitor is unplugged or the resolution changes, the bubble is clamped back into the nearest work area.
 - Do not run more than one copy; a named mutex keeps a single instance, and a second instance only shows “站会儿已经在运行”.
 - All UI copy (tray menu, Settings window, reminder popup, error dialogs, desktop bubble, and lock-screen overlay) is available in Chinese and English. Change it under “Language” in Settings or with `language`.
+- If the lock-screen image is missing, corrupt, or cannot be decoded, the overlay falls back to the current solid color and shows a single tray balloon. The lock and the countdown continue. Keep the quoted form the program writes so `#` and `;` inside a path are not treated as comments. A relative path is resolved from the folder that contains `liftly.exe`.
 
 ## License
 
