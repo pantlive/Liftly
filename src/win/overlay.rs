@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -32,13 +32,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::wide;
 use crate::config::OverlayTheme;
+use crate::hotkey::Hotkey;
 use crate::view::{self, overlay_palette, OVERLAY_IMAGE_ALPHA, OVERLAY_TEXT_ALPHA};
 
 const OVERLAY_CLASS: &str = "Liftly.Overlay";
 
 static CLASS_REGISTERED: Once = Once::new();
 static BREAK_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
-static EMERGENCY_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 规范化后的紧急解锁组合键文字；`None` 表示本次休息不显示组合键。
+static EMERGENCY_LABEL: Mutex<Option<String>> = Mutex::new(None);
 static COLOR_BG: AtomicU32 = AtomicU32::new(rgb(20, 24, 28));
 static COLOR_TITLE: AtomicU32 = AtomicU32::new(rgb(238, 243, 248));
 static COLOR_COUNTDOWN: AtomicU32 = AtomicU32::new(rgb(112, 198, 255));
@@ -61,7 +63,7 @@ impl Overlay {
     pub fn start(
         &mut self,
         deadline_ms: u64,
-        emergency_unlock: bool,
+        emergency: Option<Hotkey>,
         theme: OverlayTheme,
         image: Option<&str>,
     ) -> bool {
@@ -69,7 +71,7 @@ impl Overlay {
         ensure_class();
 
         BREAK_DEADLINE_MS.store(deadline_ms, Ordering::SeqCst);
-        EMERGENCY_ENABLED.store(emergency_unlock, Ordering::SeqCst);
+        set_emergency_label(emergency);
         let palette = overlay_palette(theme);
         COLOR_BG.store(rgb_tuple(palette.background), Ordering::SeqCst);
         COLOR_TITLE.store(rgb_tuple(palette.title), Ordering::SeqCst);
@@ -110,7 +112,7 @@ impl Overlay {
         self.destroy_windows();
         unsafe { release_overlay_image() };
         BREAK_DEADLINE_MS.store(0, Ordering::SeqCst);
-        EMERGENCY_ENABLED.store(false, Ordering::SeqCst);
+        set_emergency_label(None);
     }
 
     /// 每秒刷新倒计时，并重新压到所有置顶窗口之上。
@@ -130,6 +132,20 @@ impl Overlay {
             }
         }
     }
+}
+
+fn set_emergency_label(emergency: Option<Hotkey>) {
+    let mut slot = EMERGENCY_LABEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = emergency.map(|hotkey| hotkey.to_string());
+}
+
+fn emergency_label() -> Option<String> {
+    EMERGENCY_LABEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn ensure_class() {
@@ -329,9 +345,10 @@ unsafe fn paint(hwnd: HWND) {
     };
     draw_line(memory_dc, &countdown, width, image_dc);
 
-    let hint_text = crate::i18n::overlay_hint(lang, EMERGENCY_ENABLED.load(Ordering::SeqCst));
+    let emergency_label = emergency_label();
+    let hint_text = crate::i18n::overlay_hint(lang, emergency_label.as_deref());
     let hint = TextLine {
-        text: hint_text,
+        text: &hint_text,
         size: hint_size,
         weight: 400,
         color: COLOR_HINT.load(Ordering::SeqCst),

@@ -2,7 +2,8 @@
 
 use std::ops::RangeInclusive;
 
-use crate::i18n::{self, Lang, LanguagePref};
+use crate::hotkey::Hotkey;
+use crate::i18n::{self, Lang, LanguagePref, Msg};
 
 /// 工作时长的合法范围（分钟）。
 pub const WORK_RANGE: RangeInclusive<u32> = 1..=600;
@@ -146,6 +147,11 @@ pub struct ConfigPatch {
     pub bubble_scale: Option<u32>,
     pub bubble_theme: Option<BubbleTheme>,
     pub language: Option<LanguagePref>,
+    pub emergency_hotkey: Option<Hotkey>,
+    /// `Some(None)` 表示改成不设置。
+    pub hotkey_break_now: Option<Option<Hotkey>>,
+    /// `Some(None)` 表示改成不设置。
+    pub hotkey_toggle_pause: Option<Option<Hotkey>>,
     pub overlay_theme: Option<OverlayTheme>,
     /// `None` 不修改；`Some(None)` 清除图片；`Some(Some(path))` 设置路径。
     pub overlay_image: Option<Option<String>>,
@@ -164,6 +170,9 @@ impl ConfigPatch {
             "bubble_scale" => self.bubble_scale.is_some(),
             "bubble_theme" => self.bubble_theme.is_some(),
             "language" => self.language.is_some(),
+            "emergency_hotkey" => self.emergency_hotkey.is_some(),
+            "hotkey_break_now" => self.hotkey_break_now.is_some(),
+            "hotkey_toggle_pause" => self.hotkey_toggle_pause.is_some(),
             "overlay_theme" => self.overlay_theme.is_some(),
             "overlay_image" => self.overlay_image.is_some(),
             _ => false,
@@ -184,12 +193,15 @@ pub fn merge_into_ini(original: &str, patch: &ConfigPatch) -> Result<String, Str
 }
 
 /// 写回 INI 时使用的已知键及其注释，顺序与配置文件一致。
-const INI_KEYS: [&str; 12] = [
+const INI_KEYS: [&str; 15] = [
     "work_minutes",
     "break_minutes",
     "warn_seconds",
     "reset_on_unlock",
     "emergency_unlock",
+    "emergency_hotkey",
+    "hotkey_break_now",
+    "hotkey_toggle_pause",
     "show_bubble",
     "bubble_position",
     "bubble_scale",
@@ -199,12 +211,15 @@ const INI_KEYS: [&str; 12] = [
     "overlay_image",
 ];
 
-const INI_COMMENTS: [&str; 12] = [
+const INI_COMMENTS: [&str; 15] = [
     "# 工作时长（分钟），1-600",
     "# 休息时长（分钟），1-120",
     "# 锁定前提醒秒数，0-600；0 表示不提醒",
     "# 锁屏期间暂停计时，解锁或睡眠唤醒后是否重新开始一个完整工作周期",
-    "# 是否允许同时按住 Ctrl、Alt、Shift（左右均可）再按 F12 紧急解锁",
+    "# 是否允许使用紧急解锁组合键",
+    "# 紧急解锁组合键，默认 Ctrl+Alt+Shift+F12；至少包含 Ctrl 或 Alt，不能写 none",
+    "# 立即休息的全局热键；none 表示不设置，默认不占用组合键",
+    "# 暂停或继续的全局热键；none 表示不设置，不能与立即休息相同",
     "# 是否显示桌面倒计时气泡",
     "# 气泡位置：auto（工作区右上角）或 x,y（例如 1200,80），拖动后自动保存",
     "# 气泡大小百分比，50-300；100 为标准大小",
@@ -221,6 +236,7 @@ pub enum ConfigError {
     Break,
     Warn,
     BubbleScale,
+    HotkeyDuplicate,
 }
 
 impl ConfigError {
@@ -234,6 +250,7 @@ impl ConfigError {
                 *BUBBLE_SCALE_RANGE.start(),
                 *BUBBLE_SCALE_RANGE.end(),
             ),
+            Self::HotkeyDuplicate => i18n::tr(lang, Msg::SettingsHotkeyDuplicate).to_owned(),
         }
     }
 }
@@ -259,6 +276,9 @@ pub struct Config {
     pub bubble_scale: u32,
     pub bubble_theme: BubbleTheme,
     pub language: LanguagePref,
+    pub emergency_hotkey: Hotkey,
+    pub hotkey_break_now: Option<Hotkey>,
+    pub hotkey_toggle_pause: Option<Hotkey>,
     pub overlay_theme: OverlayTheme,
     /// 锁屏背景图片的绝对或相对路径。`None` 表示不用图片。
     pub overlay_image: Option<String>,
@@ -277,6 +297,9 @@ impl Default for Config {
             bubble_scale: 100,
             bubble_theme: BubbleTheme::Green,
             language: LanguagePref::Auto,
+            emergency_hotkey: Hotkey::DEFAULT_EMERGENCY,
+            hotkey_break_now: None,
+            hotkey_toggle_pause: None,
             overlay_theme: OverlayTheme::Dark,
             overlay_image: None,
         }
@@ -303,6 +326,22 @@ impl Config {
         }
         cfg.bubble_theme = patch.bubble_theme.unwrap_or(self.bubble_theme);
         cfg.language = patch.language.unwrap_or(self.language);
+        if let Some(hotkey) = patch.emergency_hotkey {
+            cfg.emergency_hotkey = hotkey;
+        }
+        if let Some(hotkey) = patch.hotkey_break_now {
+            cfg.hotkey_break_now = hotkey;
+        }
+        if let Some(hotkey) = patch.hotkey_toggle_pause {
+            cfg.hotkey_toggle_pause = hotkey;
+        }
+        // 只在这次补丁改了全局热键时检查，避免旧文件里已经重复时连改时长也被拒绝。
+        if (patch.hotkey_break_now.is_some() || patch.hotkey_toggle_pause.is_some())
+            && cfg.hotkey_break_now.is_some()
+            && cfg.hotkey_break_now == cfg.hotkey_toggle_pause
+        {
+            return Err(ConfigError::HotkeyDuplicate);
+        }
         cfg.overlay_theme = patch.overlay_theme.unwrap_or(self.overlay_theme);
         if let Some(image) = patch.overlay_image.clone() {
             cfg.overlay_image = normalize_overlay_image(image);
@@ -413,6 +452,22 @@ impl Config {
             "language" => {
                 if let Some(v) = LanguagePref::parse(value) {
                     self.language = v;
+                }
+            }
+            "emergency_hotkey" => {
+                // `none` 不能关闭紧急解锁，关闭仍用 emergency_unlock=false。
+                if let Some(hotkey) = Hotkey::parse(value) {
+                    self.emergency_hotkey = hotkey;
+                }
+            }
+            "hotkey_break_now" => {
+                if let Some(hotkey) = parse_global_hotkey(value) {
+                    self.hotkey_break_now = hotkey;
+                }
+            }
+            "hotkey_toggle_pause" => {
+                if let Some(hotkey) = parse_global_hotkey(value) {
+                    self.hotkey_toggle_pause = hotkey;
                 }
             }
             "overlay_theme" => {
@@ -563,6 +618,9 @@ impl Config {
             "bubble_scale" => self.bubble_scale.to_string(),
             "bubble_theme" => self.bubble_theme.as_str().to_owned(),
             "language" => self.language.as_str().to_owned(),
+            "emergency_hotkey" => self.emergency_hotkey.to_string(),
+            "hotkey_break_now" => optional_hotkey_text(self.hotkey_break_now),
+            "hotkey_toggle_pause" => optional_hotkey_text(self.hotkey_toggle_pause),
             "overlay_theme" => self.overlay_theme.as_str().to_owned(),
             // 图片路径总是加双引号写出。Windows 路径不含双引号，
             // 这样路径里的 # 或 ; 不会在下次读取时被当成行尾注释。
@@ -580,6 +638,21 @@ impl Config {
         if self.warn_seconds >= work_seconds {
             self.warn_seconds = work_seconds.saturating_sub(1);
         }
+    }
+}
+
+fn parse_global_hotkey(value: &str) -> Option<Option<Hotkey>> {
+    if value.eq_ignore_ascii_case("none") {
+        Some(None)
+    } else {
+        Hotkey::parse(value).map(Some)
+    }
+}
+
+fn optional_hotkey_text(hotkey: Option<Hotkey>) -> String {
+    match hotkey {
+        Some(hotkey) => hotkey.to_string(),
+        None => "none".to_owned(),
     }
 }
 
@@ -701,7 +774,7 @@ mod tests {
 
     #[test]
     fn merge_keeps_untouched_raw_values_and_formatting() {
-        let original = "WORK_MINUTES=1\r\nbreak_minutes = 5\r\nwarn_seconds=120 # 启动时截断\r\nreset_on_unlock=no\r\nemergency_unlock=on\r\nshow_bubble=yes\r\nbubble_position=auto\r\nbubble_scale=100\r\nbubble_theme=green\r\n";
+        let original = "WORK_MINUTES=1\r\nbreak_minutes = 5\r\nwarn_seconds=120 # 启动时截断\r\nreset_on_unlock=no\r\nemergency_unlock=on\r\nemergency_hotkey = Ctrl+Alt+Shift+F12\r\nhotkey_break_now = none\r\nhotkey_toggle_pause = none\r\nshow_bubble=yes\r\nbubble_position=auto\r\nbubble_scale=100\r\nbubble_theme=green\r\n";
         let patch = ConfigPatch {
             break_minutes: Some(10),
             ..ConfigPatch::default()
@@ -785,6 +858,10 @@ mod tests {
         assert_eq!(cfg.bubble_scale, 100);
         assert_eq!(cfg.bubble_theme, BubbleTheme::Green);
         assert_eq!(cfg.language, LanguagePref::Auto);
+        assert_eq!(cfg.emergency_hotkey, Hotkey::DEFAULT_EMERGENCY);
+        assert_eq!(cfg.emergency_hotkey.to_string(), "Ctrl+Alt+Shift+F12");
+        assert_eq!(cfg.hotkey_break_now, None);
+        assert_eq!(cfg.hotkey_toggle_pause, None);
         assert_eq!(cfg.overlay_theme, OverlayTheme::Dark);
         assert_eq!(cfg.overlay_image, None);
     }
@@ -830,6 +907,10 @@ mod tests {
              bubble_scale = 999\n\
              bubble_theme = lime\n\
              bubble_theme = 1\n\
+             emergency_hotkey = none\n\
+             emergency_hotkey = shift+a\n\
+             hotkey_break_now = f12\n\
+             hotkey_toggle_pause = win+a\n\
              overlay_theme = blue\n\
              overlay_theme = 1\n\
              overlay_image = none\n\
@@ -872,7 +953,7 @@ mod tests {
 
     #[test]
     fn saving_bubble_position_only_touches_that_key() {
-        let original = "work_minutes=37\nbreak_minutes = 5\nwarn_seconds=120\nreset_on_unlock=no\nemergency_unlock=on\nshow_bubble=yes\nbubble_position=auto\nbubble_scale=100\nbubble_theme=green\n";
+        let original = "work_minutes=37\nbreak_minutes = 5\nwarn_seconds=120\nreset_on_unlock=no\nemergency_unlock=on\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble=yes\nbubble_position=auto\nbubble_scale=100\nbubble_theme=green\n";
         let runtime = Config::parse_ini(original);
         let patch = ConfigPatch {
             bubble_position: Some(BubblePosition::At(1200, 80)),
@@ -940,7 +1021,7 @@ mod tests {
 
     #[test]
     fn patching_bubble_scale_saves_only_that_key() {
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\n";
         let runtime = Config::parse_ini(original);
         let patch = ConfigPatch {
             bubble_scale: Some(150),
@@ -1189,6 +1270,9 @@ mod tests {
             bubble_scale: 150,
             bubble_theme: BubbleTheme::Orange,
             language: LanguagePref::Auto,
+            emergency_hotkey: Hotkey::parse("Alt+F8").unwrap(),
+            hotkey_break_now: Some(Hotkey::parse("Ctrl+B").unwrap()),
+            hotkey_toggle_pause: None,
             overlay_theme: OverlayTheme::Purple,
             overlay_image: Some(r"D:\背景\a#b;c d.png".to_owned()),
         };
@@ -1196,6 +1280,9 @@ mod tests {
         assert!(text.contains("bubble_position = -500,20"));
         assert!(text.contains("bubble_scale = 150"));
         assert!(text.contains("bubble_theme = orange"));
+        assert!(text.contains("emergency_hotkey = Alt+F8"));
+        assert!(text.contains("hotkey_break_now = Ctrl+B"));
+        assert!(text.contains("hotkey_toggle_pause = none"));
         assert!(text.contains("overlay_theme = purple"));
         assert!(text.contains(r#"overlay_image = "D:\背景\a#b;c d.png""#));
         assert_eq!(Config::parse_ini(&text), cfg);
@@ -1227,7 +1314,7 @@ mod tests {
 
     #[test]
     fn patching_bubble_theme_saves_only_that_key() {
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\n";
         let runtime = Config::parse_ini(original);
         let patch = ConfigPatch {
             bubble_theme: Some(BubbleTheme::Blue),
@@ -1266,7 +1353,7 @@ mod tests {
 
     #[test]
     fn patching_pink_theme_saves_only_that_key() {
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\n";
         let runtime = Config::parse_ini(original);
         let patch = ConfigPatch {
             bubble_theme: Some(BubbleTheme::Pink),
@@ -1329,7 +1416,7 @@ mod tests {
             language: Some(LanguagePref::En),
             ..ConfigPatch::default()
         };
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\nlanguage = auto\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\nlanguage = auto\n";
         let saved = merge_into_ini(original, &patch).unwrap();
         assert_eq!(saved, original.replace("language = auto", "language = en"));
         let parsed = Config::parse_ini(&saved);
@@ -1387,6 +1474,123 @@ mod tests {
     }
 
     #[test]
+    fn hotkeys_parse_round_trip_and_old_files_gain_keys() {
+        let parsed = Config::parse_ini(
+            "emergency_hotkey = ctrl + alt + b\n\
+             hotkey_break_now = Alt+F9\n\
+             hotkey_toggle_pause = NONE\n",
+        );
+        assert_eq!(parsed.emergency_hotkey.to_string(), "Ctrl+Alt+B");
+        assert_eq!(parsed.hotkey_break_now.unwrap().to_string(), "Alt+F9");
+        assert_eq!(parsed.hotkey_toggle_pause, None);
+        assert_eq!(parsed.work_minutes, 45);
+
+        let cfg = Config {
+            emergency_hotkey: Hotkey::parse("ctrl+shift+k").unwrap(),
+            hotkey_break_now: Some(Hotkey::parse("alt+pause").unwrap()),
+            hotkey_toggle_pause: Some(Hotkey::parse("ctrl+left").unwrap()),
+            ..Config::default()
+        };
+        let text = cfg.to_ini_text("");
+        assert!(text.contains("# 是否允许使用紧急解锁组合键\n"));
+        assert!(text.contains("emergency_hotkey = Ctrl+Shift+K\n"));
+        assert!(text.contains("hotkey_break_now = Alt+Pause\n"));
+        assert!(text.contains("hotkey_toggle_pause = Ctrl+Left\n"));
+        assert_eq!(INI_KEYS.len(), 15);
+        assert_eq!(Config::parse_ini(&text), cfg);
+
+        let original = "work_minutes = 37\nbreak_minutes = 5\n";
+        let patch = ConfigPatch {
+            work_minutes: Some(30),
+            ..ConfigPatch::default()
+        };
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert!(saved.contains("work_minutes = 30\n"));
+        assert!(saved.contains(
+            "# 紧急解锁组合键，默认 Ctrl+Alt+Shift+F12；至少包含 Ctrl 或 Alt，不能写 none\n"
+        ));
+        assert!(saved.contains("emergency_hotkey = Ctrl+Alt+Shift+F12\n"));
+        assert!(saved.contains("# 立即休息的全局热键；none 表示不设置，默认不占用组合键\n"));
+        assert!(saved.contains("hotkey_break_now = none\n"));
+        assert!(saved.contains("# 暂停或继续的全局热键；none 表示不设置，不能与立即休息相同\n"));
+        assert!(saved.contains("hotkey_toggle_pause = none\n"));
+        assert!(!saved.to_ascii_lowercase().contains("language"));
+        assert_eq!(Config::parse_ini(&saved).work_minutes, 30);
+        assert_eq!(
+            Config::parse_ini(&saved).emergency_hotkey,
+            Hotkey::DEFAULT_EMERGENCY
+        );
+
+        let original =
+            "work_minutes = 37\nemergency_hotkey=ctrl+alt+b\nhotkey_break_now = Alt+F2\n";
+        let saved = merge_into_ini(original, &patch).unwrap();
+        assert!(saved.contains("work_minutes = 30\n"));
+        assert!(saved.contains("emergency_hotkey=ctrl+alt+b\n"));
+        assert!(saved.contains("hotkey_break_now = Alt+F2\n"));
+        assert!(saved.contains("hotkey_toggle_pause = none\n"));
+    }
+
+    #[test]
+    fn global_hotkey_patch_can_set_or_clear_and_rejects_duplicates() {
+        let break_now = Hotkey::parse("ctrl+alt+b").unwrap();
+        let pause = Hotkey::parse("alt+p").unwrap();
+        let patch = ConfigPatch {
+            hotkey_break_now: Some(Some(break_now)),
+            hotkey_toggle_pause: Some(Some(pause)),
+            ..ConfigPatch::default()
+        };
+        let applied = Config::default().apply_patch(&patch).unwrap();
+        assert_eq!(applied.hotkey_break_now, Some(break_now));
+        assert_eq!(applied.hotkey_toggle_pause, Some(pause));
+        assert_eq!(applied.work_minutes, 45);
+
+        let original =
+            "work_minutes = 37\nhotkey_break_now = Ctrl+Alt+B\nhotkey_toggle_pause = Alt+P\n";
+        let clear = ConfigPatch {
+            hotkey_break_now: Some(None),
+            ..ConfigPatch::default()
+        };
+        let saved = merge_into_ini(original, &clear).unwrap();
+        assert!(saved.contains("hotkey_break_now = none\n"));
+        assert!(saved.contains("hotkey_toggle_pause = Alt+P\n"));
+        assert!(saved.contains("work_minutes = 37\n"));
+        let parsed = Config::parse_ini(&saved);
+        assert_eq!(parsed.hotkey_break_now, None);
+        assert_eq!(parsed.hotkey_toggle_pause, Some(pause));
+
+        let duplicate = ConfigPatch {
+            hotkey_toggle_pause: Some(Some(break_now)),
+            ..ConfigPatch::default()
+        };
+        let runtime = Config {
+            hotkey_break_now: Some(break_now),
+            ..Config::default()
+        };
+        let error = runtime.apply_patch(&duplicate).unwrap_err();
+        assert_eq!(error, ConfigError::HotkeyDuplicate);
+        assert_eq!(error.to_string(), "立即休息和暂停不能使用相同的热键");
+        assert_eq!(
+            error.message(Lang::En),
+            "Break now and pause cannot use the same hotkey"
+        );
+        assert!(merge_into_ini(original, &duplicate)
+            .unwrap_err()
+            .contains("热键"));
+
+        // 没改热键时，即使当前两个全局热键相同，改时长仍然成功。
+        let already = Config {
+            hotkey_break_now: Some(break_now),
+            hotkey_toggle_pause: Some(break_now),
+            ..Config::default()
+        };
+        let duration = ConfigPatch {
+            work_minutes: Some(30),
+            ..ConfigPatch::default()
+        };
+        assert_eq!(already.apply_patch(&duration).unwrap().work_minutes, 30);
+    }
+
+    #[test]
     fn overlay_theme_parses_case_insensitively_and_ignores_invalid() {
         assert_eq!(Config::default().overlay_theme, OverlayTheme::Dark);
         for (value, expected) in [
@@ -1412,7 +1616,7 @@ mod tests {
 
     #[test]
     fn patching_overlay_theme_saves_only_that_key() {
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\nlanguage = en\noverlay_theme = dark\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\nlanguage = en\noverlay_theme = dark\n";
         let runtime = Config::parse_ini(original);
         let patch = ConfigPatch {
             overlay_theme: Some(OverlayTheme::Navy),
@@ -1502,7 +1706,7 @@ mod tests {
 
     #[test]
     fn quoted_overlay_image_keeps_trailing_comment() {
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\noverlay_image = \"C:\\old #a.png\" ; 保留\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\noverlay_image = \"C:\\old #a.png\" ; 保留\n";
         assert_eq!(
             Config::parse_ini(original).overlay_image.as_deref(),
             Some(r"C:\old #a.png")
@@ -1544,7 +1748,7 @@ mod tests {
             let cfg = Config::parse_ini(&format!("overlay_image = {value}\n"));
             assert_eq!(cfg.overlay_image, None, "value={value}");
         }
-        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\noverlay_image = \"C:\\a.png\" ; 旧图\n";
+        let original = "work_minutes = 37\nbreak_minutes = 5\nwarn_seconds = 120\nreset_on_unlock = false\nemergency_unlock = true\nemergency_hotkey = Ctrl+Alt+Shift+F12\nhotkey_break_now = none\nhotkey_toggle_pause = none\nshow_bubble = true\nbubble_position = auto\nbubble_scale = 100\nbubble_theme = green\noverlay_image = \"C:\\a.png\" ; 旧图\n";
         let runtime = Config::parse_ini(original);
         assert_eq!(runtime.overlay_image.as_deref(), Some(r"C:\a.png"));
         let patch = ConfigPatch {

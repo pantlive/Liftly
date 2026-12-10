@@ -126,6 +126,11 @@ pub enum Msg {
     SettingsCancel,
     SettingsErrorTitle,
     SettingsNotANumber,
+    SettingsEmergencyHotkey,
+    SettingsBreakNowHotkey,
+    SettingsPauseHotkey,
+    SettingsHotkeyInvalid,
+    SettingsHotkeyDuplicate,
 }
 
 /// 静态文案中英对照。调用方显式传入语言，测试不依赖全局 `current()`。
@@ -248,6 +253,20 @@ pub const fn tr(lang: Lang, msg: Msg) -> &'static str {
         (Lang::En, Msg::SettingsErrorTitle) => "Settings",
         (Lang::Zh, Msg::SettingsNotANumber) => "请输入数字",
         (Lang::En, Msg::SettingsNotANumber) => "Please enter a number",
+        (Lang::Zh, Msg::SettingsEmergencyHotkey) => "紧急解锁组合键",
+        (Lang::En, Msg::SettingsEmergencyHotkey) => "Emergency hotkey",
+        (Lang::Zh, Msg::SettingsBreakNowHotkey) => "立即休息热键",
+        (Lang::En, Msg::SettingsBreakNowHotkey) => "Break now hotkey",
+        (Lang::Zh, Msg::SettingsPauseHotkey) => "暂停热键",
+        (Lang::En, Msg::SettingsPauseHotkey) => "Pause/resume hotkey",
+        (Lang::Zh, Msg::SettingsHotkeyInvalid) => {
+            "请设置有效热键：至少包含 Ctrl 或 Alt；开启紧急解锁时不能为空"
+        }
+        (Lang::En, Msg::SettingsHotkeyInvalid) => {
+            "Set a valid hotkey with Ctrl or Alt; emergency unlock cannot be empty"
+        }
+        (Lang::Zh, Msg::SettingsHotkeyDuplicate) => "立即休息和暂停不能使用相同的热键",
+        (Lang::En, Msg::SettingsHotkeyDuplicate) => "Break now and pause cannot use the same hotkey",
     }
 }
 
@@ -481,14 +500,25 @@ pub fn overlay_countdown(lang: Lang, remaining_ms: u64) -> String {
     }
 }
 
-pub fn overlay_hint(lang: Lang, emergency: bool) -> &'static str {
-    match (lang, emergency) {
-        (Lang::Zh, true) => "时间到后自动解锁 · 紧急解锁：Ctrl+Alt+Shift+F12",
-        (Lang::Zh, false) => "时间到后自动解锁",
-        (Lang::En, true) => {
-            "Unlocks automatically when time is up · Emergency unlock: Ctrl+Alt+Shift+F12"
+pub fn overlay_hint(lang: Lang, hotkey: Option<&str>) -> String {
+    match (lang, hotkey) {
+        (Lang::Zh, Some(combo)) => format!("时间到后自动解锁 · 紧急解锁：{combo}"),
+        (Lang::Zh, None) => "时间到后自动解锁".to_owned(),
+        (Lang::En, Some(combo)) => {
+            format!("Unlocks automatically when time is up · Emergency unlock: {combo}")
         }
-        (Lang::En, false) => "Unlocks automatically when time is up",
+        (Lang::En, None) => "Unlocks automatically when time is up".to_owned(),
+    }
+}
+
+pub fn hotkey_register_failed(lang: Lang, combo: &str) -> String {
+    match lang {
+        Lang::Zh => format!("无法注册热键 {combo}，可能已被其他程序占用"),
+        Lang::En => {
+            format!(
+                "Could not register the hotkey {combo}. Another program may already be using it"
+            )
+        }
     }
 }
 
@@ -552,17 +582,29 @@ mod tests {
         assert_eq!(overlay_countdown(Lang::Zh, 0), "剩余 00:00");
         assert_eq!(overlay_countdown(Lang::En, 5 * 60_000), "Time left 05:00");
         assert_eq!(
-            overlay_hint(Lang::Zh, true),
+            overlay_hint(Lang::Zh, Some("Ctrl+Alt+Shift+F12")),
             "时间到后自动解锁 · 紧急解锁：Ctrl+Alt+Shift+F12"
         );
-        assert_eq!(overlay_hint(Lang::Zh, false), "时间到后自动解锁");
         assert_eq!(
-            overlay_hint(Lang::En, true),
+            overlay_hint(Lang::Zh, Some("Ctrl+Alt+B")),
+            "时间到后自动解锁 · 紧急解锁：Ctrl+Alt+B"
+        );
+        assert_eq!(overlay_hint(Lang::Zh, None), "时间到后自动解锁");
+        assert_eq!(
+            overlay_hint(Lang::En, Some("Ctrl+Alt+Shift+F12")),
             "Unlocks automatically when time is up · Emergency unlock: Ctrl+Alt+Shift+F12"
         );
         assert_eq!(
-            overlay_hint(Lang::En, false),
+            overlay_hint(Lang::En, None),
             "Unlocks automatically when time is up"
+        );
+        assert_eq!(
+            hotkey_register_failed(Lang::Zh, "Ctrl+Alt+B"),
+            "无法注册热键 Ctrl+Alt+B，可能已被其他程序占用"
+        );
+        assert_eq!(
+            hotkey_register_failed(Lang::En, "Ctrl+Alt+B"),
+            "Could not register the hotkey Ctrl+Alt+B. Another program may already be using it"
         );
         assert_eq!(overlay_window_title(Lang::Zh), "站会儿");
         assert_eq!(overlay_window_title(Lang::En), "Liftly");
@@ -666,6 +708,19 @@ mod tests {
         (Msg::SettingsCancel, "取消", "Cancel"),
         (Msg::SettingsErrorTitle, "设置提示", "Settings"),
         (Msg::SettingsNotANumber, "请输入数字", "Please enter a number"),
+        (Msg::SettingsEmergencyHotkey, "紧急解锁组合键", "Emergency hotkey"),
+        (Msg::SettingsBreakNowHotkey, "立即休息热键", "Break now hotkey"),
+        (Msg::SettingsPauseHotkey, "暂停热键", "Pause/resume hotkey"),
+        (
+            Msg::SettingsHotkeyInvalid,
+            "请设置有效热键：至少包含 Ctrl 或 Alt；开启紧急解锁时不能为空",
+            "Set a valid hotkey with Ctrl or Alt; emergency unlock cannot be empty",
+        ),
+        (
+            Msg::SettingsHotkeyDuplicate,
+            "立即休息和暂停不能使用相同的热键",
+            "Break now and pause cannot use the same hotkey",
+        ),
     ];
 
     fn has_cjk(text: &str) -> bool {
@@ -884,6 +939,9 @@ mod tests {
             break_range_error(Lang::En, 1, 120),
             warn_range_error(Lang::En, 600),
             bubble_scale_range_error(Lang::En, 50, 300),
+            hotkey_register_failed(Lang::En, "Ctrl+Alt+B"),
+            overlay_hint(Lang::En, Some("Ctrl+Alt+Shift+F12")),
+            overlay_hint(Lang::En, None),
         ] {
             assert!(!has_cjk(&text), "English copy contains Chinese: {text}");
         }

@@ -13,13 +13,14 @@ People who sit for long stretches often forget to stand up, and their lower back
 
 - Before lock, a reminder window pops up in the bottom-right corner and counts down every second (click to dismiss; if the popup cannot be created it falls back to a tray balloon).
 - By default a compact always-on-top countdown bubble sits in the top-right of the work area (about 134×32 at 96 DPI and 100% scale): light-green background, thin green border and small rounded corners by default. A single line updates every second with “距休息 MM:SS” (or “Break in MM:SS” in English), and the Liftly icon sits on the right. While paused it shows “已暂停 MM:SS” / “Paused MM:SS” and uses that skin's paused colors. It hides during breaks and while the workstation is locked, and it does not steal focus. Hover the bubble edge for a resize cursor and drag to change size (50%–300%); dragging the middle still moves it. On release it clamps to the nearest monitor work area and saves to the INI. You can hide it, resize it, or switch skins (fresh green / sky blue / warm orange / dark / sakura pink) from the tray menu; those choices persist.
-- During a break it enumerates every monitor, creates a topmost full-screen overlay on each, and shows the reminder and remaining break time in the center. English copy is “Time to stand up and move!”, “Time left MM:SS”, and “Unlocks automatically when time is up” (plus the emergency-unlock chord when that option is on).
+- During a break it enumerates every monitor, creates a topmost full-screen overlay on each, and shows the reminder and remaining break time in the center. English copy is “Time to stand up and move!”, “Time left MM:SS”, and “Unlocks automatically when time is up” (plus the emergency-unlock chord when that option is on; the default chord is Ctrl+Alt+Shift+F12).
 - In the tray menu, “Lock screen background” offers Dark, Navy, Forest, Warm, and Purple. “Choose image…” accepts JPG, JPEG, PNG, and BMP. “Clear image” restores the solid color. Each monitor displays its own center-cropped, dimmed image, with extra shading behind the text. Changes are saved to the INI and apply on the next break while the current timer keeps running. If the image is missing or unreadable, Liftly uses the selected solid color for that break, shows one tray balloon, and keeps the lock active.
 - Low-level keyboard and mouse hooks block input during the break; time-up unlocks automatically.
-- The tray context menu has presets for work, break, and warning durations, plus bubble size (small / standard / large / larger / extra large), bubble skin (fresh green / sky blue / warm orange / dark / sakura pink), and lock-screen background (dark / navy / forest / warm / purple, with an optional custom image). “自定义…” or “设置…” lets you type any legal duration and toggle the unlock options; double-clicking the tray icon also opens Settings.
+- The tray context menu has presets for work, break, and warning durations, plus bubble size (small / standard / large / larger / extra large), bubble skin (fresh green / sky blue / warm orange / dark / sakura pink), and lock-screen background (dark / navy / forest / warm / purple, with an optional custom image). “自定义…” or “设置…” lets you type any legal duration and change the unlock options and hotkeys; double-clicking the tray icon also opens Settings.
 - The entire UI is available in Chinese and English. Choose “English” under “Language” in Settings and save: the tray menu, tray tips and balloons, Settings window, reminder popup, error dialogs, desktop bubble, and lock-screen overlay all switch immediately without resetting the timer. “System default” follows the Windows display language.
 - Timing pauses while the workstation is locked; unlocking or waking from sleep starts a fresh full work period.
-- Emergency unlock: during a break, hold Ctrl, Alt, and Shift (either side) and press F12 to end the break early (on by default, can be turned off).
+- Emergency unlock: during a break, press the emergency chord to end the break early (the default is Ctrl+Alt+Shift+F12; change it in Settings or the INI; on by default, and it can be turned off). The overlay hint shows the current chord.
+- Optional global hotkeys: assign chords for “take a break now” and “pause/resume” in Settings or the INI. Both default to unset. To clear a binding, focus its field in Settings and press Backspace, or set it to `none` in the INI. Saving applies hotkey changes immediately and preserves the current timer. If another program already owns the chord, a tray balloon reports the registration failure.
 - Driven by a monotonic clock and a single `SetTimer`; no polling while idle.
 
 All UI copy follows `language` and can be changed in Settings; the desktop bubble and lock-screen overlay use the same setting.
@@ -48,7 +49,7 @@ After you download or build it, put `liftly.exe` in any folder and double-click.
 
 `liftly.ini` must sit in the same folder as `liftly.exe`. Missing files use the defaults; unknown keys and illegal values are ignored.
 
-Changes from the tray take effect immediately and are saved to `liftly.ini`, keeping comments and other settings. Unchanged command-line overrides are not written back. Saving while working restarts the work timer; while paused it stays paused and resets the work duration; an in-progress break is left alone. Dragging the bubble only saves position; dragging an edge to resize only saves size and (when the top-left corner moved) position; neither resets the timer. “显示桌面倒计时”, “气泡大小”, and “气泡皮肤” on the tray menu only affect the bubble and also do not reset the timer. Lock-screen colors and the optional image are only written to the config: they do not reset the timer and take effect on the next break. If saving fails, a tray balloon still appears and the change stays in effect for this run. The timer keeps running while the Settings window is open; when a break starts the window is closed and unsaved edits are discarded.
+Changes from the tray take effect immediately and are saved to `liftly.ini`, keeping comments and other settings. Unchanged command-line overrides are not written back. Changing the work, break, or warning duration restarts the work timer while working; while paused it stays paused and resets the work duration; an in-progress break is left alone. Changing only the language or a hotkey does not reset the timer. Dragging the bubble only saves position; dragging an edge to resize only saves size and (when the top-left corner moved) position; neither resets the timer. “显示桌面倒计时”, “气泡大小”, and “气泡皮肤” on the tray menu only affect the bubble and also do not reset the timer. Lock-screen colors and the optional image take effect on the next break and keep the current timer running. If saving fails, a tray balloon still appears and the change stays in effect for this run. The timer keeps running while the Settings window is open; when a break starts the window is closed and unsaved edits are discarded.
 
 ## Settings
 
@@ -58,7 +59,10 @@ Changes from the tray take effect immediately and are saved to `liftly.ini`, kee
 | `break_minutes` | `5` | `1..=120` | Break duration (minutes) |
 | `warn_seconds` | `60` | `0..=600` | Seconds to warn before lock; `0` means no warning. Values greater than or equal to the work duration are truncated to work duration minus 1 second |
 | `reset_on_unlock` | `true` | `true/false` | Pause timing while locked; start a fresh full work period after unlock or wake |
-| `emergency_unlock` | `true` | `true/false` | During a break, allow Ctrl+Alt+Shift (either side) and F12 to unlock early |
+| `emergency_unlock` | `true` | `true/false` | During a break, allow the emergency chord. The default chord is Ctrl+Alt+Shift+F12 |
+| `emergency_hotkey` | `Ctrl+Alt+Shift+F12` | chord | Emergency-unlock chord. Case-insensitive, joined with `+`, and must include Ctrl or Alt, for example `Ctrl+Alt+B`. Keys: A–Z, 0–9, F1–F24, Space, Insert, Delete, Home, End, PageUp, PageDown, Pause, and the arrow keys. The Win key is not supported. `none` is rejected; turn the feature off with `emergency_unlock = false`. Illegal values are ignored |
+| `hotkey_break_now` | `none` | chord or `none` | Global hotkey: press during work to start a break now. Unset by default so it does not take a chord from another program. A tray balloon reports a registration failure |
+| `hotkey_toggle_pause` | `none` | chord or `none` | Global hotkey: press during work to pause or resume. Unset by default, and it cannot be the same chord as break now |
 | `show_bubble` | `true` | `true/false` | Show the desktop countdown bubble; always hidden during breaks and while locked |
 | `bubble_position` | `auto` | `auto` or `x,y` | Top-left of the bubble; `auto` means top-right of the work area. Saved on drag; off-screen positions are clamped back into the visible work area |
 | `bubble_scale` | `100` | `50..=300` | Bubble size percent; `100` is the standard size. The tray menu can switch 80/100/125/150/200, or you can drag the bubble edge |
@@ -82,8 +86,17 @@ warn_seconds = 60
 # Pause while locked; start a fresh full work period after unlock or wake
 reset_on_unlock = true
 
-# Allow Ctrl+Alt+Shift (either side) and F12 as emergency unlock
+# Allow the emergency-unlock chord
 emergency_unlock = true
+
+# Emergency chord; default Ctrl+Alt+Shift+F12. Must include Ctrl or Alt. none is not accepted
+emergency_hotkey = Ctrl+Alt+Shift+F12
+
+# Global hotkey for break now; none means unset and does not claim a chord
+hotkey_break_now = none
+
+# Global hotkey for pause or resume; none means unset. Cannot match break now
+hotkey_toggle_pause = none
 
 # Show the desktop countdown bubble
 show_bubble = true

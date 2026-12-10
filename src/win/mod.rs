@@ -2,6 +2,7 @@
 
 mod autostart;
 pub mod bubble;
+mod global_hotkey;
 pub mod hooks;
 pub mod overlay;
 pub mod popup;
@@ -27,12 +28,14 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
     merge_into_ini, BubblePosition, BubbleTheme, Config, ConfigPatch, OverlayTheme,
     BUBBLE_SCALE_RANGE,
 };
+use crate::hotkey::Hotkey;
 use crate::i18n::{self, Lang, Msg};
 use crate::schedule::{Event, Phase, Schedule};
 use crate::view;
@@ -154,6 +157,8 @@ pub fn run() {
             away: false,
             locked: false,
             startup_attempts: 0,
+            startup_announced: false,
+            hotkey_notice: None,
         };
         APP.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(app));
@@ -164,6 +169,7 @@ pub fn run() {
         APP.with(|cell| {
             if let Some(app) = cell.borrow_mut().as_mut() {
                 app.wts_registered = wts_ok;
+                app.register_global_hotkeys();
                 app.update_tip(now);
                 app.sync_bubble(now);
                 app.arm_timer(now);
@@ -370,20 +376,29 @@ struct App {
     away: bool,
     locked: bool,
     startup_attempts: u32,
+    startup_announced: bool,
+    /// 启动气泡之后再提示，避免被“已启动”气泡盖住；托盘未就绪时先留着。
+    hotkey_notice: Option<String>,
 }
 
 impl App {
     /// 所有设置入口共用同一流程，写盘失败仍保留本次运行的新配置。
-    fn apply_patch(&mut self, patch: ConfigPatch) {
+    /// 返回 `true` 表示已经按新配置重新注册了全局热键。
+    fn apply_patch(&mut self, patch: ConfigPatch) -> bool {
         let Ok(cfg) = self.cfg.apply_patch(&patch) else {
-            return;
+            return false;
         };
+        let hotkeys_changed =
+            patch.hotkey_break_now.is_some() || patch.hotkey_toggle_pause.is_some();
         self.cfg = cfg;
         apply_ui_language(&self.cfg);
         let now = now_ms();
-        // 只改语言时无需重启工作周期，也不应关闭正在显示的提醒弹窗。
+        // 只改语言或热键时无需重启工作周期，也不应关闭正在显示的提醒弹窗。
         let mut timing_patch = patch.clone();
         timing_patch.language = None;
+        timing_patch.emergency_hotkey = None;
+        timing_patch.hotkey_break_now = None;
+        timing_patch.hotkey_toggle_pause = None;
         // 锁屏背景只影响下一次休息，不重置当前计时。
         timing_patch.overlay_theme = None;
         timing_patch.overlay_image = None;
@@ -395,6 +410,47 @@ impl App {
         self.update_tip(now);
         self.arm_timer(now);
         self.save_patch(&patch);
+        if hotkeys_changed {
+            self.register_global_hotkeys();
+        }
+        hotkeys_changed
+    }
+
+    fn emergency_combo(&self) -> Option<Hotkey> {
+        self.cfg
+            .emergency_unlock
+            .then_some(self.cfg.emergency_hotkey)
+    }
+
+    fn register_global_hotkeys(&mut self) {
+        global_hotkey::unregister_all(self.hwnd);
+        let failed = global_hotkey::register_all(self.hwnd, &self.cfg);
+        self.hotkey_notice = if failed.is_empty() {
+            None
+        } else {
+            let lang = i18n::current();
+            Some(
+                failed
+                    .iter()
+                    .map(|combo| i18n::hotkey_register_failed(lang, combo))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        // 启动提示还没显示时先留着，避免失败提示被下一条气泡盖住。
+        if self.startup_announced {
+            self.flush_hotkey_notice();
+        }
+    }
+
+    fn flush_hotkey_notice(&mut self) {
+        let Some(text) = self.hotkey_notice.as_deref() else {
+            return;
+        };
+        let lang = i18n::current();
+        if self.tray.balloon(i18n::tr(lang, Msg::AppName), text) {
+            self.hotkey_notice = None;
+        }
     }
 
     /// 只把本次用户修改的字段写回 INI；保存失败不影响本次运行。
@@ -595,6 +651,8 @@ impl App {
                 MB_OK | MB_ICONWARNING,
             );
         }
+        self.startup_announced = true;
+        self.flush_hotkey_notice();
         true
     }
 
@@ -653,15 +711,16 @@ impl App {
     fn enter_break(&mut self, now: u64) {
         self.popup.hide();
         close_overlay_picker();
+        let emergency = self.emergency_combo();
         let image = overlay_image_path(&self.cfg);
         let failed = self.overlay.start(
             self.schedule.deadline_ms(),
-            self.cfg.emergency_unlock,
+            emergency,
             self.cfg.overlay_theme,
             image.as_deref(),
         );
         if self.hooks.is_none() {
-            self.hooks = Some(hooks::install(self.hwnd, self.cfg.emergency_unlock));
+            self.hooks = Some(hooks::install(self.hwnd, emergency));
         }
         if failed {
             let lang = i18n::current();
@@ -744,6 +803,7 @@ impl App {
     }
 
     fn cleanup(&mut self) {
+        global_hotkey::unregister_all(self.hwnd);
         settings::close_without_save();
         close_overlay_picker();
         unsafe {
@@ -766,6 +826,9 @@ impl App {
         if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 {
             self.tray.readd();
             self.update_tip(now_ms());
+            if self.startup_announced {
+                self.flush_hotkey_notice();
+            }
             return WndOutcome::Handled(0);
         }
 
@@ -791,6 +854,21 @@ impl App {
             }
             WM_EMERGENCY_UNLOCK => {
                 self.emergency_unlock();
+                WndOutcome::Handled(0)
+            }
+            WM_HOTKEY => {
+                // 设置窗口打开时所有者会被禁用，忽略注销前已经入队的热键消息。
+                if !MENU_OPEN.load(Ordering::SeqCst)
+                    && !self.locked
+                    && self.schedule.phase() != Phase::Breaking
+                    && unsafe { IsWindowEnabled(self.hwnd) != 0 }
+                {
+                    match wparam as i32 {
+                        global_hotkey::ID_BREAK_NOW => self.break_now(),
+                        global_hotkey::ID_TOGGLE_PAUSE => self.toggle_pause(),
+                        _ => {}
+                    }
+                }
                 WndOutcome::Handled(0)
             }
             WM_BUBBLE_MOVED => {
@@ -977,18 +1055,24 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             Some(tray::MenuAction::SetBubbleTheme(value)) => app.set_bubble_theme(value),
             Some(tray::MenuAction::SetOverlayTheme(value)) => app.set_overlay_theme(value),
             Some(tray::MenuAction::ClearOverlayImage) => app.set_overlay_image(None),
-            Some(tray::MenuAction::SetWork(value)) => app.apply_patch(ConfigPatch {
-                work_minutes: Some(value),
-                ..ConfigPatch::default()
-            }),
-            Some(tray::MenuAction::SetBreak(value)) => app.apply_patch(ConfigPatch {
-                break_minutes: Some(value),
-                ..ConfigPatch::default()
-            }),
-            Some(tray::MenuAction::SetWarn(value)) => app.apply_patch(ConfigPatch {
-                warn_seconds: Some(value),
-                ..ConfigPatch::default()
-            }),
+            Some(tray::MenuAction::SetWork(value)) => {
+                app.apply_patch(ConfigPatch {
+                    work_minutes: Some(value),
+                    ..ConfigPatch::default()
+                });
+            }
+            Some(tray::MenuAction::SetBreak(value)) => {
+                app.apply_patch(ConfigPatch {
+                    break_minutes: Some(value),
+                    ..ConfigPatch::default()
+                });
+            }
+            Some(tray::MenuAction::SetWarn(value)) => {
+                app.apply_patch(ConfigPatch {
+                    warn_seconds: Some(value),
+                    ..ConfigPatch::default()
+                });
+            }
             Some(tray::MenuAction::Exit) => {
                 app.cleanup();
                 return true;
@@ -1020,16 +1104,24 @@ unsafe fn open_settings(hwnd: HWND) {
     let Some(cfg) = cfg else {
         return;
     };
+    // 设置窗口里的热键控件需要收到按键；已注册的全局热键会被系统直接截走。
+    global_hotkey::unregister_all(hwnd);
     let patch = settings::show(hwnd, &cfg);
+    if IsWindow(hwnd) == 0 {
+        return;
+    }
     APP.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            if let Some(app) = slot.as_mut() {
-                if let Some(patch) = patch {
-                    app.apply_patch(patch);
-                }
-                app.arm_timer(now_ms());
-            }
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
+        let reregistered = patch.is_some_and(|patch| app.apply_patch(patch));
+        if !reregistered {
+            app.register_global_hotkeys();
         }
+        app.arm_timer(now_ms());
     });
 }
 
